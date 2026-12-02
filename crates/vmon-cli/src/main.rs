@@ -306,6 +306,12 @@ fn apply_mooncake_flag(
     }
 }
 
+fn split_slurm_job_spec(spec: &str) -> (&str, Option<u16>) {
+    spec.rsplit_once(':')
+        .and_then(|(id, port)| port.parse().ok().map(|port| (id, Some(port))))
+        .unwrap_or((spec, None))
+}
+
 /// Resolve node list: merge CLI nodes with Slurm discovery results.
 /// When no nodes are given and no explicit flags, auto-detects from
 /// `SLURM_JOB_NODELIST` environment variable.
@@ -320,19 +326,16 @@ fn resolve_nodes(
     // Each entry can be "job_id" or "job_id:port"
     if !slurm_jobs.is_empty() {
         for spec in &slurm_jobs {
-            let (job_id, port) = match spec.rsplit_once(':') {
-                Some((id, p)) if p.parse::<u16>().is_ok() => (id, Some(p.to_string())),
-                _ => (spec.as_str(), None),
-            };
+            let (job_id, port) = split_slurm_job_spec(spec);
             match discover_slurm_nodes(&[job_id.to_string()], None) {
                 Ok(hosts) => {
                     if hosts.is_empty() {
                         eprintln!("Warning: job {job_id} returned no nodes");
                     } else {
-                        let label = port.as_deref().unwrap_or("default");
+                        let label = port.map_or_else(|| "default".to_string(), |p| p.to_string());
                         eprintln!("Slurm job {job_id}: {} node(s) (port {label})", hosts.len());
                         for h in hosts {
-                            if let Some(ref p) = port {
+                            if let Some(p) = port {
                                 result.push(format!("{h}:{p}"));
                             } else {
                                 result.push(h);
@@ -698,8 +701,25 @@ fn spawn_slurm_cluster_stats_task(handle: vmon_core::scraper::SharedSlurmCluster
 #[derive(Debug, Clone)]
 enum SlurmFollowFilter {
     User,
-    JobIds(Vec<String>),
+    JobIds(Vec<(String, u16)>),
     JobName(String),
+}
+
+fn requested_ports(selections: &[(String, u16)], job_id: &str, allocation_id: &str) -> Vec<u16> {
+    // %i can report an array task or heterogeneous component when the user
+    // selected the parent or the task's own allocation ID.
+    let parent_id = job_id.split(['_', '+']).next().unwrap_or(job_id);
+    selections
+        .iter()
+        .filter_map(|(id, port)| {
+            (id == job_id || id == allocation_id || id == parent_id).then_some(*port)
+        })
+        .collect()
+}
+
+struct SlurmFollowSnapshot {
+    jobs: Vec<vmon_core::slurm::SlurmJobInfo>,
+    ports_by_job: HashMap<String, Vec<u16>>,
 }
 
 /// Configuration for how to expand SLURM-discovered hosts into scrape addresses
@@ -716,15 +736,13 @@ enum DynamoFollowMode {
 /// `filter`.
 ///
 /// Returns:
-/// - `Some(jobs)` — squeue ran and parsed (may be empty if no jobs match).
+/// - `Some(snapshot)` — squeue ran and parsed (may contain no matching jobs).
 /// - `None` — squeue failed (binary missing, non-zero exit, ...); the caller
 ///   skips the merge so a transient failure doesn't spuriously stamp
 ///   `end_time` on every tracked job.
-async fn query_slurm_jobs(
-    filter: &SlurmFollowFilter,
-) -> Option<Vec<vmon_core::slurm::SlurmJobInfo>> {
+async fn query_slurm_jobs(filter: &SlurmFollowFilter) -> Option<SlurmFollowSnapshot> {
     let mut cmd = tokio::process::Command::new("squeue");
-    cmd.args(["-h", "-t", "RUNNING", "-o", "%i|%j|%M|%N"]);
+    cmd.args(["-h", "-t", "RUNNING", "-o", "%i|%j|%M|%N|%A"]);
     match filter {
         SlurmFollowFilter::User => {
             let user = std::env::var("USER").unwrap_or_default();
@@ -732,7 +750,8 @@ async fn query_slurm_jobs(
                 cmd.args(["-u", &user]);
             }
         }
-        SlurmFollowFilter::JobIds(ids) => {
+        SlurmFollowFilter::JobIds(selections) => {
+            let ids: Vec<&str> = selections.iter().map(|(id, _)| id.as_str()).collect();
             cmd.args(["-j", &ids.join(",")]);
         }
         SlurmFollowFilter::JobName(name) => {
@@ -762,15 +781,17 @@ async fn query_slurm_jobs(
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     let mut jobs = Vec::new();
+    let mut ports_by_job = HashMap::new();
     for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(4, '|').collect();
-        if parts.len() < 4 {
+        let parts: Vec<&str> = line.splitn(5, '|').collect();
+        if parts.len() < 5 {
             continue;
         }
         let job_id = parts[0].trim().to_string();
         let job_name = parts[1].trim().to_string();
         let elapsed = parts[2].trim();
         let nodelist_compact = parts[3].trim().to_string();
+        let allocation_id = parts[4].trim();
         if job_id.is_empty() || nodelist_compact.is_empty() {
             continue;
         }
@@ -790,6 +811,12 @@ async fn query_slurm_jobs(
             tokio::task::spawn_blocking(move || expand_slurm_nodelist(&nodelist_for_blocking))
                 .await
                 .unwrap_or_default();
+        if let SlurmFollowFilter::JobIds(selections) = filter {
+            ports_by_job.insert(
+                job_id.clone(),
+                requested_ports(selections, &job_id, allocation_id),
+            );
+        }
         jobs.push(vmon_core::slurm::SlurmJobInfo {
             job_id,
             job_name,
@@ -801,7 +828,7 @@ async fn query_slurm_jobs(
     }
     // Newest job first (most recent start_time); job_id breaks ties for stability.
     jobs.sort_by(|a, b| b.start_time.cmp(&a.start_time).then_with(|| a.job_id.cmp(&b.job_id)));
-    Some(jobs)
+    Some(SlurmFollowSnapshot { jobs, ports_by_job })
 }
 
 /// Merge a fresh squeue snapshot into the existing `slurm_jobs` list.
@@ -859,25 +886,38 @@ fn merge_slurm_jobs(
 
 /// Compute the desired scrape address list from a set of jobs (vLLM mode).
 /// Hosts come from each job's `nodes`, expanded via `expand_nodes` (range
-/// patterns) and normalized with `normalize_addrs`. Order is stable: jobs
-/// in the order given, hosts in `nodes` order, deduped.
+/// patterns) and normalized with that job's selected ports or the default.
+/// Deduplicate complete scrape addresses so jobs sharing a host keep distinct ports.
 ///
 /// Includes ended jobs that are still in the list (i.e. within the grace
 /// window — `merge_slurm_jobs` drops them once `grace` has elapsed). The
 /// row needs to remain in the scrape set so the TUI can render `(ended)`
 /// against it instead of having the row disappear instantly.
-fn desired_addrs_vllm(jobs: &[vmon_core::slurm::SlurmJobInfo], default_port: u16) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+fn desired_addrs_vllm(
+    jobs: &[vmon_core::slurm::SlurmJobInfo],
+    default_port: u16,
+    selected_ports: Option<&HashMap<String, Vec<u16>>>,
+) -> Vec<String> {
+    let mut addrs = Vec::new();
+    let mut seen = HashSet::new();
     for job in jobs {
-        for h in &job.nodes {
-            if seen.insert(h.clone()) {
-                hosts.push(h.clone());
+        let ports = match selected_ports.map(|ports| ports.get(&job.job_id)) {
+            // Startup discovers metadata by host. A job sharing a host may not
+            // have matched the explicit selector in any follow poll.
+            Some(None) => continue,
+            Some(Some(ports)) if !ports.is_empty() => ports.as_slice(),
+            _ => std::slice::from_ref(&default_port),
+        };
+        let hosts = expand_nodes(&job.nodes);
+        for port in ports {
+            for addr in normalize_addrs(&hosts, *port) {
+                if seen.insert(addr.clone()) {
+                    addrs.push(addr);
+                }
             }
         }
     }
-    let expanded = expand_nodes(&hosts);
-    normalize_addrs(&expanded, default_port)
+    addrs
 }
 
 /// Compute the desired scrape address list from a set of jobs (Dynamo,
@@ -1135,6 +1175,7 @@ fn spawn_slurm_follow_task(
         // class (e) — stale-port detection.
         let mut dead_ticks: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
+        let mut ports_by_job = HashMap::new();
         // Don't skip the immediate first tick: startup-time `addrs` can
         // include stale hosts (e.g. SLURM_JOB_NODELIST left over from a
         // prior allocation), and the user-filtered `query_slurm_jobs`
@@ -1150,23 +1191,28 @@ fn spawn_slurm_follow_task(
             let Some(fresh) = query_slurm_jobs(&filter).await else {
                 continue;
             };
+            ports_by_job.extend(fresh.ports_by_job);
 
             // Take a snapshot for the desired-addr computation while holding
             // the jobs lock briefly.
             let snapshot = {
                 let mut jobs = jobs_handle.lock().expect("slurm_jobs mutex poisoned");
                 let now = std::time::SystemTime::now();
-                let newly_ended = merge_slurm_jobs(&mut jobs, fresh, now, grace);
+                let newly_ended = merge_slurm_jobs(&mut jobs, fresh.jobs, now, grace);
                 for id in &newly_ended {
                     tracing::info!(job_id = %id, "SLURM job left squeue, freezing uptime");
                 }
                 jobs.clone()
             };
+            ports_by_job.retain(|id, _| snapshot.iter().any(|job| job.job_id == *id));
 
-            // Recompute the desired scrape address list from the surviving
-            // (non-ended) jobs.
+            // Recompute the desired scrape addresses from the current job snapshot.
             let desired: Vec<String> = match &dynamo {
-                None => desired_addrs_vllm(&snapshot, default_port),
+                None => desired_addrs_vllm(
+                    &snapshot,
+                    default_port,
+                    matches!(filter, SlurmFollowFilter::JobIds(_)).then_some(&ports_by_job),
+                ),
                 Some(DynamoFollowMode::Explicit {
                     base_port,
                     ranks_per_host,
@@ -1882,11 +1928,9 @@ async fn main() {
                     SlurmFollowFilter::JobIds(
                         slurm_job
                             .iter()
-                            .map(|s| {
-                                s.rsplit_once(':')
-                                    .filter(|(_, p)| p.parse::<u16>().is_ok())
-                                    .map(|(id, _)| id.to_string())
-                                    .unwrap_or_else(|| s.clone())
+                            .map(|spec| {
+                                let (id, selected_port) = split_slurm_job_spec(spec);
+                                (id.to_string(), selected_port.unwrap_or(port))
                             })
                             .collect(),
                     )
@@ -2942,11 +2986,71 @@ patterns = ["vllm:mooncake_store_"]
             follow_test_job("200", &["node02", "node03"], 30, None),
             follow_test_job("300", &["node04"], 300, Some(10)), // ended, within grace
         ];
-        let addrs = desired_addrs_vllm(&jobs, 8000);
+        let addrs = desired_addrs_vllm(&jobs, 8000, None);
         assert_eq!(
             addrs,
             vec!["node01:8000", "node02:8000", "node03:8000", "node04:8000"]
         );
+    }
+
+    #[test]
+    fn follow_keeps_each_selected_job_port_through_node_changes_and_grace() {
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let mut jobs = vec![
+            follow_test_job("100", &["node01"], 5, None),
+            follow_test_job("200", &["node01"], 10, None),
+            follow_test_job("300", &["node01"], 15, None),
+            follow_test_job("400", &["node02"], 20, None),
+        ];
+        let selected_ports = HashMap::from([
+            ("100".to_string(), vec![8001]),
+            ("200".to_string(), vec![8002]),
+            ("300".to_string(), vec![8000]),
+        ]);
+        assert_eq!(
+            desired_addrs_vllm(&jobs, 8000, Some(&selected_ports)),
+            vec!["node01:8001", "node01:8002", "node01:8000"]
+        );
+
+        let fresh = vec![
+            follow_test_job("100", &["node03"], 5, None),
+            follow_test_job("300", &["node01"], 15, None),
+        ];
+        assert_eq!(
+            merge_slurm_jobs(&mut jobs, fresh.clone(), now, grace),
+            vec!["200", "400"]
+        );
+        assert_eq!(
+            desired_addrs_vllm(&jobs, 8000, Some(&selected_ports)),
+            vec!["node03:8001", "node01:8002", "node01:8000"]
+        );
+        merge_slurm_jobs(&mut jobs, fresh, now + grace, grace);
+        assert_eq!(
+            desired_addrs_vllm(&jobs, 8000, Some(&selected_ports)),
+            vec!["node03:8001", "node01:8000"]
+        );
+    }
+
+    #[test]
+    fn selected_ports_match_slurm_task_component_and_allocation_ids() {
+        let selections = vec![
+            ("100".to_string(), 8001),
+            ("100_4".to_string(), 8002),
+            ("110".to_string(), 8003),
+            ("200".to_string(), 8004),
+            ("200+1".to_string(), 8005),
+        ];
+        assert_eq!(
+            requested_ports(&selections, "100_4", "110"),
+            vec![8001, 8002, 8003]
+        );
+        assert_eq!(requested_ports(&selections, "100_5", "111"), vec![8001]);
+        assert_eq!(
+            requested_ports(&selections, "200+1", "201"),
+            vec![8004, 8005]
+        );
+        assert!(requested_ports(&selections, "300", "300").is_empty());
     }
 
     #[test]
