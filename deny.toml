@@ -1,5 +1,10 @@
 [advisories]
-ignore = []
+ignore = [
+    # humantime is flagged as unmaintained, with no vulnerability and no
+    # upgrade. vmon uses only `parse_duration`, on its own command-line
+    # arguments. Remove this entry when the dependency is replaced.
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained only; used to parse CLI durations" },
+]
 
 [licenses]
 confidence-threshold = 0.8
