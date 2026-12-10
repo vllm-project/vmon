@@ -262,6 +262,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Version of the JSON report format written by this build.
+///
+/// Reports from before versioning carry no version and are read as version 1.
+/// Version 2 added the labeled counter maps, the `extra` passthrough and the
+/// time-averaged concurrency fields. Raise it when a change would make an
+/// older reader misread a report, not when a field is merely added.
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
+
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
@@ -493,6 +501,20 @@ pub struct NodeSample {
     pub kv_fetch_in_progress: f64,
     #[serde(default)]
     pub kv_fetch_completed_waiting: f64,
+
+    // === Time-averaged concurrency ===
+    // Request-seconds finished in the interval divided by its length. Unlike
+    // `running` and `waiting`, which are sampled at the moment of the scrape,
+    // these count requests that started and finished between scrapes.
+    /// Mean requests in the system (queued or running).
+    #[serde(default)]
+    pub avg_requests_in_flight: f64,
+    /// Mean requests being processed by the engine.
+    #[serde(default)]
+    pub avg_requests_running: f64,
+    /// Mean requests waiting in the queue.
+    #[serde(default)]
+    pub avg_requests_waiting: f64,
 
     // === Scheduler Queue Breakdown ===
     #[serde(default)]
@@ -775,6 +797,9 @@ impl From<&NodeMetrics> for NodeSample {
             kv_fetch_waiting_to_start: n.kv_fetch_waiting_to_start,
             kv_fetch_in_progress: n.kv_fetch_in_progress,
             kv_fetch_completed_waiting: n.kv_fetch_completed_waiting,
+            avg_requests_in_flight: n.avg_requests_in_flight,
+            avg_requests_running: n.avg_requests_running,
+            avg_requests_waiting: n.avg_requests_waiting,
             // Scheduler queue breakdown
             has_waiting_by_reason: n.has_waiting_by_reason,
             waiting_capacity: n.requests_waiting_capacity,
@@ -939,6 +964,9 @@ impl NodeSample {
         fix_f64(&mut self.kv_fetch_waiting_to_start);
         fix_f64(&mut self.kv_fetch_in_progress);
         fix_f64(&mut self.kv_fetch_completed_waiting);
+        fix_f64(&mut self.avg_requests_in_flight);
+        fix_f64(&mut self.avg_requests_running);
+        fix_f64(&mut self.avg_requests_waiting);
         fix_f64(&mut self.waiting_capacity);
         fix_f64(&mut self.waiting_deferred);
         fix_f64(&mut self.admission_rejections_per_sec);

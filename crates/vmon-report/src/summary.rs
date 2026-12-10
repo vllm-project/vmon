@@ -37,6 +37,15 @@ const CORRUPTED_REQUESTS: &str = "vllm:corrupted_requests";
 /// exporters). They stay valid while vLLM itself does not answer.
 const HOST_PREFIXES: &[&str] = &["gpu_", "ib_"];
 
+/// Series that show how loaded the node was, in order of preference. The
+/// time-averaged one is preferred because it also sees short requests.
+const LOAD_SIGNALS: &[&str] = &["avg_requests_in_flight", "running", "generation_tps"];
+/// The steady phase spans the samples at or above this share of the plateau.
+const STEADY_FRACTION: f64 = 0.9;
+/// A steady phase shorter than this is not trusted; statistics then cover the
+/// whole collection.
+const MIN_STEADY_SAMPLES: usize = 5;
+
 /// Observations of one series: (elapsed seconds, value).
 type Series = Vec<(f64, f64)>;
 
@@ -67,7 +76,13 @@ struct NodeSeries {
 /// 95th percentile and last value; for cumulative counters the last value and
 /// the increase over the collection; the series that never left zero; and the
 /// peaks that stand far above their series' mean; and `alerts`, the conditions
-/// that mean something went wrong rather than merely varied. Latency fields (`*_ms`) are
+/// that mean something went wrong rather than merely varied.
+///
+/// A collection usually brackets the load: it starts before the load ramps up
+/// and ends after it drains. Averaging over those edges understates the load
+/// level, so the statistics cover only the steady phase when one is found
+/// (`statistics_cover` says which, `phases` gives its bounds). Totals, alerts
+/// and `always_zero` always describe the whole collection. Latency fields (`*_ms`) are
 /// zero whenever no request finished in a window, so their statistics cover
 /// only the windows that had observations. A node's first sample has no
 /// earlier scrape to difference against, so its rates are zero and its
@@ -217,19 +232,28 @@ impl NodeSeries {
 
     fn finish(self, total_samples: usize) -> Value {
         let alerts = self.alerts(total_samples);
+        let phase = steady_phase(&self.metrics);
+        let in_phase = |series: &mut Series| {
+            if let Some(phase) = &phase {
+                series.retain(|&(at, _)| at >= phase.start && at <= phase.end);
+            }
+        };
         let mut always_zero: Vec<String> = Vec::new();
         let mut outliers: Vec<(f64, Value)> = Vec::new();
         let mut metrics = Map::new();
         for (name, mut series) in self.metrics {
+            if series.iter().all(|&(_, v)| v == 0.0) {
+                always_zero.push(name);
+                continue;
+            }
+            in_phase(&mut series);
             if name.ends_with("_ms") {
                 series.retain(|&(_, v)| v != 0.0);
             }
-            match stats(&series) {
-                Some(stats) => {
-                    outliers.extend(stats.outlier(&name));
-                    metrics.insert(name, stats.to_json());
-                }
-                None => always_zero.push(name),
+            // A series active only outside the steady phase has no statistics.
+            if let Some(stats) = stats(&series) {
+                outliers.extend(stats.outlier(&name));
+                metrics.insert(name, stats.to_json());
             }
         }
 
@@ -248,7 +272,12 @@ impl NodeSeries {
         let mut extra = Map::new();
         for (key, fields) in self.extra {
             let mut entry = Map::new();
-            for (field, series) in fields {
+            let mut observed = false;
+            for (field, mut series) in fields {
+                observed |= series.iter().any(|&(_, v)| v != 0.0);
+                if field != "total" {
+                    in_phase(&mut series);
+                }
                 if field == "total" {
                     if !series.is_empty() {
                         entry.insert(field, counter_json(&series));
@@ -258,9 +287,9 @@ impl NodeSeries {
                     entry.insert(field, stats.to_json());
                 }
             }
-            if entry.is_empty() {
+            if !observed {
                 always_zero.push(key);
-            } else {
+            } else if !entry.is_empty() {
                 extra.insert(key, Value::Object(entry));
             }
         }
@@ -287,6 +316,15 @@ impl NodeSeries {
             "missing_samples": total_samples.saturating_sub(self.present),
             "vllm_unhealthy_samples": self.vllm_unhealthy,
             "alerts": alerts,
+            "statistics_cover": if phase.is_some() { "steady" } else { "all" },
+            "phases": phase.map(|p| json!({
+                "load_signal": p.signal,
+                "plateau": round(p.plateau),
+                "steady_start_secs": round(p.start),
+                "steady_end_secs": round(p.end),
+                "steady_samples": p.samples,
+                "load_variation": round(p.variation),
+            })),
             "metrics": metrics,
             "totals": totals,
             "breakdowns": self.breakdowns,
@@ -336,6 +374,53 @@ fn counter_json(series: &[(f64, f64)]) -> Value {
     let growth = counter_growth(series);
     let last = series.last().map_or(0.0, |&(_, v)| v);
     json!({ "last": last, "increase": growth.increase, "resets": growth.resets })
+}
+
+/// The part of a collection during which the load held its level.
+struct SteadyPhase {
+    signal: &'static str,
+    /// Typical load while active: the median of the non-zero samples.
+    plateau: f64,
+    start: f64,
+    end: f64,
+    samples: usize,
+    /// Standard deviation of the load within the phase, relative to its mean.
+    /// Near zero for one flat level; large when the phase spans several.
+    variation: f64,
+}
+
+/// Find the steady phase from the first load signal that was ever non-zero:
+/// from the first to the last sample at or above `STEADY_FRACTION` of the
+/// plateau. Ramp-up before it and drain after it are left out.
+fn steady_phase(metrics: &BTreeMap<String, Series>) -> Option<SteadyPhase> {
+    let (signal, series) = LOAD_SIGNALS.iter().find_map(|&signal| {
+        let series = metrics.get(signal)?;
+        series.iter().any(|&(_, v)| v > 0.0).then_some((signal, series))
+    })?;
+    let mut active: Vec<f64> = series.iter().map(|&(_, v)| v).filter(|&v| v > 0.0).collect();
+    active.sort_by(f64::total_cmp);
+    let plateau = active[active.len() / 2];
+    let threshold = STEADY_FRACTION * plateau;
+    let start = series.iter().find(|&&(_, v)| v >= threshold)?.0;
+    let end = series.iter().rev().find(|&&(_, v)| v >= threshold)?.0;
+    let inside: Vec<f64> = series
+        .iter()
+        .filter(|&&(at, _)| at >= start && at <= end)
+        .map(|&(_, v)| v)
+        .collect();
+    if inside.len() < MIN_STEADY_SAMPLES {
+        return None;
+    }
+    let mean = inside.iter().sum::<f64>() / inside.len() as f64;
+    let variance = inside.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / inside.len() as f64;
+    Some(SteadyPhase {
+        signal,
+        plateau,
+        start,
+        end,
+        samples: inside.len(),
+        variation: variance.sqrt() / mean,
+    })
 }
 
 /// Alert on a cumulative counter of bad events that increased during the
@@ -568,6 +653,82 @@ mod tests {
         assert_eq!(n["outliers"][0]["at_secs"], 30.0);
     }
 
+    /// Idle, ramp-up, a flat level of 16, drain, idle.
+    fn bracketed_load(i: u64) -> f64 {
+        match i {
+            0..=2 => 0.0,
+            3 => 4.0,
+            4 => 8.0,
+            5..=24 => 16.0,
+            25 => 6.0,
+            _ => 0.0,
+        }
+    }
+
+    #[test]
+    fn statistics_cover_the_steady_phase_only() {
+        let samples: Vec<TimeSample> = (0..30)
+            .map(|i| {
+                let load = bracketed_load(i);
+                let n = NodeSample {
+                    vllm_healthy: true,
+                    avg_requests_in_flight: load,
+                    generation_tps: 100.0 * load,
+                    // Errors during the drain: outside the statistics, but
+                    // still an alert and not "always zero".
+                    http_error_rate: if i == 26 { 0.5 } else { 0.0 },
+                    generation_tokens_total: 1000 * i,
+                    ..NodeSample::default()
+                };
+                sample(2.0 * i as f64, Some(n))
+            })
+            .collect();
+        let n = &summarize(&samples)["nodes"][NODE];
+
+        assert_eq!(n["statistics_cover"], "steady");
+        assert_eq!(
+            n["phases"],
+            json!({
+                "load_signal": "avg_requests_in_flight",
+                "plateau": 16.0,
+                "steady_start_secs": 10.0,
+                "steady_end_secs": 48.0,
+                "steady_samples": 20,
+                "load_variation": 0.0,
+            })
+        );
+        let tps = &n["metrics"]["generation_tps"];
+        assert_eq!(
+            (&tps["n"], &tps["mean"], &tps["min"]),
+            (&json!(20), &json!(1600.0), &json!(1600.0))
+        );
+        // Whole-collection facts are unaffected by the phase.
+        assert_eq!(n["totals"]["generation_tokens_total"]["increase"], 29_000.0);
+        assert_eq!(n["alerts"][0]["alert"], "http_errors");
+        assert!(n["metrics"].get("http_error_rate").is_none());
+        let zero = n["always_zero"].as_array().unwrap();
+        assert!(!zero.contains(&json!("http_error_rate")));
+    }
+
+    #[test]
+    fn statistics_cover_everything_without_a_usable_steady_phase() {
+        // Too short for a steady phase to be trusted.
+        let samples: Vec<TimeSample> = (0..4)
+            .map(|i| {
+                let n = NodeSample {
+                    avg_requests_in_flight: 8.0,
+                    vllm_healthy: true,
+                    ..NodeSample::default()
+                };
+                sample(2.0 * i as f64, Some(n))
+            })
+            .collect();
+        let n = &summarize(&samples)["nodes"][NODE];
+        assert_eq!(n["statistics_cover"], "all");
+        assert_eq!(n["phases"], Value::Null);
+        assert_eq!(n["metrics"]["avg_requests_in_flight"]["n"], 3);
+    }
+
     fn alerts_of(samples: &[TimeSample]) -> Value {
         summarize(samples)["nodes"][NODE]["alerts"].clone()
     }
@@ -712,8 +873,10 @@ mod tests {
         let s = summarize(&samples);
         let n = &s["nodes"][NODE];
         assert_eq!(n["vllm_unhealthy_samples"], 6);
-        assert_eq!(n["metrics"]["gpu_utilization"]["n"], 11);
-        // Ticks 3..=7: the first answering tick has no baseline.
+        // Ticks 3..=7: the first answering tick has no baseline. They are
+        // also the steady phase, which bounds the host statistics too.
+        assert_eq!(n["statistics_cover"], "steady");
+        assert_eq!(n["metrics"]["gpu_utilization"]["n"], 5);
         assert_eq!(n["metrics"]["generation_tps"]["n"], 5);
         assert_eq!(n["metrics"]["generation_tps"]["min"], 1003.0);
         assert_eq!(
