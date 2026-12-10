@@ -37,9 +37,14 @@ const CORRUPTED_REQUESTS: &str = "vllm:corrupted_requests";
 /// exporters). They stay valid while vLLM itself does not answer.
 const HOST_PREFIXES: &[&str] = &["gpu_", "ib_"];
 
-/// Series that show how loaded the node was, in order of preference. The
-/// time-averaged one is preferred because it also sees short requests.
-const LOAD_SIGNALS: &[&str] = &["avg_requests_in_flight", "running", "generation_tps"];
+/// Series that show how loaded the node was, in order of preference. Token
+/// rates come first because tokens are counted as they are processed, so
+/// they follow the load in time whatever the request length. The
+/// time-averaged concurrency cannot be used: it books a request's whole
+/// duration to the interval the request finished in, which for requests
+/// longer than the scrape interval lands in the drain. The sampled `running`
+/// gauge misses requests shorter than the interval and is the last resort.
+const LOAD_SIGNALS: &[&str] = &["generation_tps", "prompt_tps", "running"];
 /// The steady phase spans the samples at or above this share of the plateau.
 const STEADY_FRACTION: f64 = 0.9;
 /// A steady phase shorter than this is not trusted; statistics then cover the
@@ -689,8 +694,8 @@ mod tests {
         assert_eq!(
             n["phases"],
             json!({
-                "load_signal": "avg_requests_in_flight",
-                "plateau": 16.0,
+                "load_signal": "generation_tps",
+                "plateau": 1600.0,
                 "steady_start_secs": 10.0,
                 "steady_end_secs": 48.0,
                 "steady_samples": 20,
@@ -716,7 +721,7 @@ mod tests {
         let samples: Vec<TimeSample> = (0..4)
             .map(|i| {
                 let n = NodeSample {
-                    avg_requests_in_flight: 8.0,
+                    generation_tps: 800.0,
                     vllm_healthy: true,
                     ..NodeSample::default()
                 };
@@ -726,7 +731,35 @@ mod tests {
         let n = &summarize(&samples)["nodes"][NODE];
         assert_eq!(n["statistics_cover"], "all");
         assert_eq!(n["phases"], Value::Null);
-        assert_eq!(n["metrics"]["avg_requests_in_flight"]["n"], 3);
+        assert_eq!(n["metrics"]["generation_tps"]["n"], 3);
+    }
+
+    #[test]
+    fn long_requests_do_not_move_the_steady_phase_into_the_drain() {
+        // Ten 100-second requests start one second apart and are scraped
+        // every second. Tokens flow from the start, but each request's
+        // duration is booked when it finishes, at seconds 100..=109.
+        let samples: Vec<TimeSample> = (0..=115)
+            .map(|i| {
+                let active = (0..10).filter(|start| (*start..start + 100).contains(&i)).count();
+                let n = NodeSample {
+                    vllm_healthy: true,
+                    generation_tps: 50.0 * active as f64,
+                    running: active as f64,
+                    avg_requests_in_flight: if (100..=109).contains(&i) { 100.0 } else { 0.0 },
+                    ..NodeSample::default()
+                };
+                sample(i as f64, Some(n))
+            })
+            .collect();
+        let n = &summarize(&samples)["nodes"][NODE];
+        assert_eq!(n["phases"]["load_signal"], "generation_tps");
+        assert_eq!(n["phases"]["steady_start_secs"], 8.0);
+        assert_eq!(n["phases"]["steady_end_secs"], 100.0);
+        // Averaged over the busy period, the booked durations give the real
+        // concurrency rather than the burst of 100.
+        let in_flight = n["metrics"]["avg_requests_in_flight"]["mean"].as_f64().unwrap();
+        assert!(in_flight < 10.0, "{in_flight}");
     }
 
     fn alerts_of(samples: &[TimeSample]) -> Value {

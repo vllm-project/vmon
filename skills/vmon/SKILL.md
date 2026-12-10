@@ -97,7 +97,9 @@ drains. Averaging over those edges understates the load, so when a steady
 phase is found, `metrics`, `extra` statistics and `outliers` cover only it.
 `phases` reports how it was found:
 
-- `load_signal`: the series used, `avg_requests_in_flight` when available.
+- `load_signal`: the series used: `generation_tps`, else `prompt_tps`, else
+  `running`. Token rates follow the load in time. The `avg_requests_*`
+  fields do not, see below, so they are not used to find the phase.
 - `plateau`: the median of that series while it was non-zero. The phase runs
   from the first to the last sample at or above 90% of it.
 - `load_variation`: standard deviation of the load inside the phase over its
