@@ -53,10 +53,10 @@ wait
 
 | Key | Content |
 |---|---|
-| `samples`, `missing_samples`, `vllm_unhealthy_samples` | How many ticks the node appeared in, was absent from, or appeared in with vLLM not answering. The first tick or two are normally missing. |
+| `samples`, `missing_samples`, `vllm_unhealthy_samples` | How many ticks the node appeared in, was absent from, or appeared in with vLLM not answering. The first tick or two are normally missing. Ticks without vLLM count toward the GPU and InfiniBand statistics only. |
 | `alerts` | Conditions that mean something went wrong, each from a counter of bad events or from the node going away. Empty on a clean run. See below. |
 | `metrics` | For each windowed or instantaneous series: `n`, `mean`, `min`, `p50`, `p95`, `max`, `max_at_secs`, `last`. |
-| `totals` | Cumulative counters (`*_total`): `last` and `increase` over the collection. `increase` is null if the server restarted. |
+| `totals` | Cumulative counters (`*_total`): `last`, `increase` over the collection, and `resets`. A counter that went down means the server restarted: `resets` counts those, and `increase` adds up the growth before and after, so it can exceed `last`. |
 | `breakdowns` | Latest value of labeled counters: finish reasons, prompt-token sources, cache tiers, HTTP status classes. |
 | `extra` | The same statistics for every passthrough series (see below). |
 | `always_zero` | Series that never left zero. A metric listed here was scraped and stayed zero, or the server does not export it. |
@@ -75,6 +75,9 @@ Check `alerts` before reading any number. An entry is a fact, not a guess:
 | `http_errors` | Any interval had non-2xx responses | `max_error_rate`, `first_at_secs` |
 | `vllm_unhealthy` | The node was present but vLLM did not answer | `samples` |
 | `node_missing` | The node disappeared after it had first appeared | `samples` |
+
+After a server restart `total` is the counter's current value and can be
+smaller than `increase`, which keeps the events from before the restart.
 
 `corrupted_requests` needs the server to run with
 `VLLM_COMPUTE_NANS_IN_LOGITS=1`; without it the counter does not exist and

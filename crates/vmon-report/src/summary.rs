@@ -33,6 +33,10 @@ const FEATURE_GROUPS: &[(&str, &str)] = &[
 /// when started with `VLLM_COMPUTE_NANS_IN_LOGITS=1`.
 const CORRUPTED_REQUESTS: &str = "vllm:corrupted_requests";
 
+/// Prefixes of the fields measured on the host (GPU and InfiniBand
+/// exporters). They stay valid while vLLM itself does not answer.
+const HOST_PREFIXES: &[&str] = &["gpu_", "ib_"];
+
 /// Observations of one series: (elapsed seconds, value).
 type Series = Vec<(f64, f64)>;
 
@@ -42,6 +46,8 @@ struct NodeSeries {
     /// Index of the first collection sample the node appeared in.
     first_index: usize,
     vllm_unhealthy: usize,
+    /// Whether a sample with vLLM answering has been recorded yet.
+    vllm_seen: bool,
     /// Optional features seen on any sample, by `FEATURE_GROUPS` name.
     features: Vec<&'static str>,
     model_name: String,
@@ -66,7 +72,9 @@ struct NodeSeries {
 /// only the windows that had observations. A node's first sample has no
 /// earlier scrape to difference against, so its rates are zero and its
 /// histograms cover everything since server start; it counts toward totals
-/// but not toward the statistics.
+/// but not toward the statistics. While vLLM does not answer, a node still
+/// reports host metrics and its vLLM fields hold placeholders; those samples
+/// count toward `vllm_unhealthy_samples` and the host statistics only.
 pub fn summarize(samples: &[TimeSample]) -> Value {
     let mut nodes: BTreeMap<String, NodeSeries> = BTreeMap::new();
     for (index, sample) in samples.iter().enumerate() {
@@ -95,12 +103,16 @@ pub fn summarize(samples: &[TimeSample]) -> Value {
 
 impl NodeSeries {
     fn record(&mut self, index: usize, elapsed: f64, node: &NodeSample) {
-        let first = self.present == 0;
-        if first {
+        let first_host = self.present == 0;
+        if first_host {
             self.first_index = index;
         }
         self.present += 1;
-        if !node.vllm_healthy {
+        let vllm = node.vllm_healthy;
+        let first_vllm = vllm && !self.vllm_seen;
+        if vllm {
+            self.vllm_seen = true;
+        } else {
             self.vllm_unhealthy += 1;
         }
         for (present, name) in [
@@ -122,6 +134,11 @@ impl NodeSeries {
             return;
         };
         for (key, value) in fields {
+            let host = HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
+            if !host && !vllm {
+                continue;
+            }
+            let first = if host { first_host } else { first_vllm };
             match value {
                 Value::Number(n) => {
                     let Some(v) = n.as_f64() else { continue };
@@ -218,16 +235,14 @@ impl NodeSeries {
 
         let mut totals = Map::new();
         for (name, series) in self.totals {
-            let (Some(first), Some(last)) = (series.first(), series.last()) else {
+            if series.is_empty() {
                 continue;
-            };
-            if last.1 == 0.0 {
+            }
+            if series.iter().all(|&(_, v)| v == 0.0) {
                 always_zero.push(name);
                 continue;
             }
-            // A smaller last value means the server restarted mid-collection.
-            let increase = (last.1 >= first.1).then_some(last.1 - first.1);
-            totals.insert(name, json!({ "last": last.1, "increase": increase }));
+            totals.insert(name, counter_json(&series));
         }
 
         let mut extra = Map::new();
@@ -235,9 +250,8 @@ impl NodeSeries {
             let mut entry = Map::new();
             for (field, series) in fields {
                 if field == "total" {
-                    if let (Some(first), Some(last)) = (series.first(), series.last()) {
-                        let increase = (last.1 >= first.1).then_some(last.1 - first.1);
-                        entry.insert(field, json!({ "last": last.1, "increase": increase }));
+                    if !series.is_empty() {
+                        entry.insert(field, counter_json(&series));
                     }
                 } else if let Some(stats) = stats(&series) {
                     outliers.extend(stats.outlier(&format!("{key}.{field}")));
@@ -284,26 +298,61 @@ impl NodeSeries {
     }
 }
 
+/// Growth of a cumulative counter over a series of observations.
+struct CounterGrowth {
+    /// Sum of the increases between consecutive observations. After a reset
+    /// the counter restarted from zero, so its new value is all increase.
+    increase: f64,
+    /// Times the counter went down, which is a server restart.
+    resets: u32,
+    /// When the first increase was observed.
+    first_increase_at: Option<f64>,
+}
+
+fn counter_growth(series: &[(f64, f64)]) -> CounterGrowth {
+    let mut growth = CounterGrowth {
+        increase: 0.0,
+        resets: 0,
+        first_increase_at: None,
+    };
+    for pair in series.windows(2) {
+        let (before, (at, after)) = (pair[0].1, pair[1]);
+        let step = if after >= before {
+            after - before
+        } else {
+            growth.resets += 1;
+            after
+        };
+        if step > 0.0 {
+            growth.increase += step;
+            growth.first_increase_at.get_or_insert(at);
+        }
+    }
+    growth
+}
+
+/// `last`, `increase` and `resets` of a cumulative counter.
+fn counter_json(series: &[(f64, f64)]) -> Value {
+    let growth = counter_growth(series);
+    let last = series.last().map_or(0.0, |&(_, v)| v);
+    json!({ "last": last, "increase": growth.increase, "resets": growth.resets })
+}
+
 /// Alert on a cumulative counter of bad events that increased during the
 /// collection. With `include_earlier`, a counter that was already non-zero
 /// when the collection started is reported as well.
 fn counter_alert(name: &str, series: &[(f64, f64)], include_earlier: bool) -> Option<Value> {
-    let (first, last) = (series.first()?, series.last()?);
-    // A smaller value means the server restarted; what it shows now is new.
-    let increase = if last.1 >= first.1 {
-        last.1 - first.1
-    } else {
-        last.1
-    };
-    if increase <= 0.0 && !(include_earlier && last.1 > 0.0) {
+    let last = series.last()?.1;
+    let growth = counter_growth(series);
+    let seen_earlier = include_earlier && series.iter().any(|&(_, v)| v > 0.0);
+    if growth.increase <= 0.0 && !seen_earlier {
         return None;
     }
-    let first_increase_at = series.iter().find(|&&(_, v)| v != first.1).map(|&(at, _)| round(at));
     Some(json!({
         "alert": name,
-        "total": last.1,
-        "increase": increase,
-        "first_increase_at_secs": first_increase_at,
+        "total": last,
+        "increase": growth.increase,
+        "first_increase_at_secs": growth.first_increase_at.map(round),
     }))
 }
 
@@ -602,6 +651,77 @@ mod tests {
                 { "alert": "node_missing", "samples": 2 },
             ])
         );
+    }
+
+    #[test]
+    fn bad_events_before_a_restart_still_alert() {
+        let samples: Vec<TimeSample> = (0..12)
+            .map(|i| {
+                let mut n = node(i);
+                // Five corrupted requests, then the server restarts.
+                let total = if (4..8).contains(&i) { 5.0 } else { 0.0 };
+                n.extra.insert(CORRUPTED_REQUESTS.to_string(), corrupted(total));
+                n.preemptions_total = match i {
+                    0..=2 => 0,
+                    3..=7 => 4,
+                    _ => 1,
+                };
+                sample(2.0 * i as f64, Some(n))
+            })
+            .collect();
+        assert_eq!(
+            alerts_of(&samples),
+            json!([
+                {
+                    "alert": "corrupted_requests",
+                    "total": 0.0,
+                    "increase": 5.0,
+                    "first_increase_at_secs": 8.0,
+                },
+                {
+                    "alert": "preemptions",
+                    "total": 1.0,
+                    "increase": 5.0,
+                    "first_increase_at_secs": 6.0,
+                },
+            ])
+        );
+        let totals = &summarize(&samples)["nodes"][NODE]["totals"];
+        assert_eq!(
+            totals["preemptions_total"],
+            json!({ "last": 1.0, "increase": 5.0, "resets": 1 })
+        );
+    }
+
+    #[test]
+    fn samples_without_vllm_keep_host_metrics_only() {
+        // vLLM answers from the third tick and is down for the last four,
+        // while the GPU exporter answers throughout.
+        let samples: Vec<TimeSample> = (0..12)
+            .map(|i| {
+                let healthy = (2..8).contains(&i);
+                let mut n = if healthy {
+                    node(i)
+                } else {
+                    NodeSample::default()
+                };
+                n.gpu_utilization = Some(50.0);
+                sample(2.0 * i as f64, Some(n))
+            })
+            .collect();
+        let s = summarize(&samples);
+        let n = &s["nodes"][NODE];
+        assert_eq!(n["vllm_unhealthy_samples"], 6);
+        assert_eq!(n["metrics"]["gpu_utilization"]["n"], 11);
+        // Ticks 3..=7: the first answering tick has no baseline.
+        assert_eq!(n["metrics"]["generation_tps"]["n"], 5);
+        assert_eq!(n["metrics"]["generation_tps"]["min"], 1003.0);
+        assert_eq!(
+            n["totals"]["generation_tokens_total"],
+            json!({ "last": 4500.0, "increase": 2500.0, "resets": 0 })
+        );
+        assert_eq!(n["breakdowns"]["success_by_reason"]["stop"], 70);
+        assert!(!n["always_zero"].as_array().unwrap().contains(&json!("generation_tokens_total")));
     }
 
     #[test]

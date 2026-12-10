@@ -258,6 +258,10 @@ impl From<&IbSample> for IbDevice {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
@@ -513,8 +517,9 @@ pub struct NodeSample {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_name: String,
     /// Whether the vLLM endpoint answered this tick. A node can appear with
-    /// only host data (GPU, InfiniBand) while vLLM is down.
-    #[serde(default)]
+    /// only host data (GPU, InfiniBand) while vLLM is down. Reports written
+    /// before this field existed read as healthy.
+    #[serde(default = "default_true")]
     pub vllm_healthy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_sleeping: Option<bool>,

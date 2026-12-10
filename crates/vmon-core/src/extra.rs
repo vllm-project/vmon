@@ -99,8 +99,27 @@ fn series_key(family_name: &str, sample: &Sample) -> String {
         return family_name.to_string();
     }
     labels.sort();
-    let body: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+    let body: Vec<String> = labels
+        .iter()
+        .map(|(k, v)| format!("{k}=\"{}\"", escape_label_value(v)))
+        .collect();
     format!("{family_name}{{{}}}", body.join(","))
+}
+
+/// Escape a label value the way the Prometheus text format does. The parser
+/// hands over decoded values, and writing them back unescaped would let a
+/// value containing `",other="` produce the key of a different label set.
+fn escape_label_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// One passthrough series reduced for reporting.
@@ -414,5 +433,24 @@ vllm:example_seconds_sum{engine="0"} 35.0
             panic!("expected a histogram");
         };
         assert_eq!(*count, 20);
+    }
+    #[test]
+    fn label_values_are_escaped_so_distinct_series_keep_distinct_keys() {
+        let extras = collect(
+            r#"# TYPE vllm:example_events_total counter
+vllm:example_events_total{a="x\",b=\"y"} 1.0
+vllm:example_events_total{a="x",b="y"} 2.0
+vllm:example_events_total{a="line\nbreak\\"} 4.0
+"#,
+        );
+        let keys: Vec<&str> = extras.series.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                r#"vllm:example_events{a="line\nbreak\\"}"#,
+                r#"vllm:example_events{a="x",b="y"}"#,
+                r#"vllm:example_events{a="x\",b=\"y"}"#,
+            ]
+        );
     }
 }

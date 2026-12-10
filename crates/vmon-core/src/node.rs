@@ -1115,6 +1115,10 @@ pub fn regroup_dp_engines(nodes: &mut [NodeMetrics], ever_healthy: &HashSet<Stri
                 folded.http_requests_by_status = head_row.http_requests_by_status.clone();
                 folded.server_load = head_row.server_load;
                 folded.is_sleeping = head_row.is_sleeping;
+                // Passthrough series are reduced for the endpoint as a whole
+                // and are not split by engine, so they stay with the head.
+                folded.extra = head_row.extra.clone();
+                folded.extra_dropped = head_row.extra_dropped;
             }
             folded.recompute_mfu();
             nodes[i] = folded;
@@ -2141,7 +2145,21 @@ mod tests {
             // Different port — untouched bystander.
             NodeMetrics::offline("p13:8001".into()),
         ];
+        let corrupted = crate::extra::ExtraMetric::Counter {
+            total: 3.0,
+            per_sec: 0.0,
+        };
+        nodes[1].extra.insert("vllm:corrupted_requests".into(), corrupted.clone());
+        nodes[1].extra_dropped = 2;
         regroup_dp_engines(&mut nodes, &HashSet::new());
+
+        // Endpoint-level passthrough series stay on the head only.
+        assert_eq!(
+            nodes[1].extra.get("vllm:corrupted_requests"),
+            Some(&corrupted)
+        );
+        assert_eq!(nodes[1].extra_dropped, 2);
+        assert!(nodes[0].extra.is_empty());
 
         // Every group member is now healthy with 4 engines.
         for (i, expect_ranks) in [(1, 0..4), (2, 4..8), (0, 8..12), (3, 12..16)] {
