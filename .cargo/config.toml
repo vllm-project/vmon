@@ -1,0 +1,9 @@
+[env]
+# The vendored libzmq declares its command struct 64-byte aligned and only
+# allocates it that way when HAVE_POSIX_MEMALIGN is defined, which the
+# zeromq-src build never does. Plain malloc gives 16 bytes; a compiler that
+# targets AVX then stores to it with aligned moves and the process dies with
+# SIGSEGV on the first socket command (seen with GCC 15 on Ubuntu 26.04).
+# Every target vmon builds for has posix_memalign. The cache line size is the
+# alignment it is asked for and must match the struct's 64.
+CXXFLAGS = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"

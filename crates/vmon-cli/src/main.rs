@@ -30,6 +30,12 @@ fn render_report(
     }
 }
 
+/// Render the compact summary of a collection as pretty-printed JSON.
+fn render_summary(samples: &[vmon_core::sample::TimeSample]) -> String {
+    let summary = vmon_report::summary::summarize(samples);
+    serde_json::to_string_pretty(&summary).unwrap_or_default()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1940,6 +1946,7 @@ async fn main() {
             interval,
             port,
             output,
+            summary,
             gpu_port,
             ib_port,
             mooncake,
@@ -1959,6 +1966,10 @@ async fn main() {
                 return;
             }
             init_tracing_stderr();
+            if summary.as_ref() == Some(&output) {
+                eprintln!("--summary and --output must be different files");
+                std::process::exit(1);
+            }
             let resolved = resolve_nodes(nodes, slurm_job, slurm_job_name);
             let expanded = expand_nodes(&resolved);
             let addrs = if dynamo {
@@ -2074,6 +2085,14 @@ async fn main() {
             });
 
             eprintln!("Report written to {}", output.display());
+            if let Some(path) = summary {
+                let content = render_summary(&collector.samples);
+                write_report_atomic(&path, &content).unwrap_or_else(|e| {
+                    eprintln!("Failed to write {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                eprintln!("Summary written to {}", path.display());
+            }
             if let Some(handle) = raw_handle {
                 match handle.await {
                     Ok(Ok(summaries)) => {
@@ -2096,6 +2115,18 @@ async fn main() {
                     }
                 }
             }
+        }
+        Command::Summary { file } => {
+            let content = std::fs::read_to_string(&file).unwrap_or_else(|e| {
+                eprintln!("Failed to read {}: {e}", file.display());
+                std::process::exit(1);
+            });
+            let report: vmon_core::replay::ReplayFile = serde_json::from_str(&content)
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to parse JSON: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", render_summary(&report.samples));
         }
         Command::Replay { file, speed } => {
             init_tracing_file();

@@ -8,7 +8,7 @@
 //! (the replay reader side) use the same struct definitions so the two halves
 //! cannot drift.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -258,6 +258,14 @@ impl From<&IbSample> for IbDevice {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 /// A single time-series sample for one node.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NodeSample {
@@ -486,6 +494,94 @@ pub struct NodeSample {
     #[serde(default)]
     pub kv_fetch_completed_waiting: f64,
 
+    // === Scheduler Queue Breakdown ===
+    #[serde(default)]
+    pub has_waiting_by_reason: bool,
+    /// Requests waiting for scheduling capacity.
+    #[serde(default)]
+    pub waiting_capacity: f64,
+    /// Requests deferred by transient constraints.
+    #[serde(default)]
+    pub waiting_deferred: f64,
+    /// Admission attempts rejected by a queue limit, per second.
+    #[serde(default)]
+    pub admission_rejections_per_sec: f64,
+    /// Windowed mean preemptions per finished request.
+    #[serde(default)]
+    pub avg_request_preemptions: f64,
+    /// Cumulative prefix-cache hit tokens by the cache tier that supplied them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_tokens_cached_by_source: BTreeMap<String, u64>,
+
+    // === Identity and state ===
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_name: String,
+    /// Whether the vLLM endpoint answered this tick. A node can appear with
+    /// only host data (GPU, InfiniBand) while vLLM is down. Reports written
+    /// before this field existed read as healthy.
+    #[serde(default = "default_true")]
+    pub vllm_healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_sleeping: Option<bool>,
+
+    // === Cumulative counters (since server start) ===
+    #[serde(default)]
+    pub prompt_tokens_total: u64,
+    #[serde(default)]
+    pub generation_tokens_total: u64,
+    #[serde(default)]
+    pub prompt_tokens_cached_total: u64,
+    #[serde(default)]
+    pub request_success_total: u64,
+    #[serde(default)]
+    pub preemptions_total: u64,
+    #[serde(default)]
+    pub admission_rejections_total: u64,
+    #[serde(default)]
+    pub spec_decode_draft_tokens_total: u64,
+    #[serde(default)]
+    pub spec_decode_verified_tokens_total: u64,
+    #[serde(default)]
+    pub spec_decode_accepted_tokens_total: u64,
+    #[serde(default)]
+    pub external_kv_transfer_tokens_total: u64,
+    /// Finished requests by finish reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub success_by_reason: BTreeMap<String, u64>,
+    /// Prompt tokens by source: local_compute, local_cache_hit, external_kv_transfer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_tokens_by_source: BTreeMap<String, u64>,
+    /// Admission rejections by the queue limit that rejected them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub admission_rejections_by_reason: BTreeMap<String, u64>,
+    /// HTTP responses by status class.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_requests_by_status: BTreeMap<String, u64>,
+
+    // === Windowed request shape ===
+    #[serde(default)]
+    pub avg_prefill_kv_computed: f64,
+    #[serde(default)]
+    pub prompt_tokens_p50: f64,
+    #[serde(default)]
+    pub prompt_tokens_p99: f64,
+    #[serde(default)]
+    pub generation_tokens_p50: f64,
+    #[serde(default)]
+    pub generation_tokens_p99: f64,
+    /// Windowed acceptance rate by draft position (0-based).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spec_decode_acceptance_per_pos: BTreeMap<u32, f64>,
+
+    // === Passthrough ===
+    /// `vllm:` metric families without a dedicated field, reduced by
+    /// Prometheus type and keyed by `name{label="value",...}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, crate::extra::ExtraMetric>,
+    /// Passthrough series dropped by the per-scrape bound.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_dropped: usize,
+
     // === KV Cache Block Residency (--kv-cache-metrics) ===
     #[serde(default)]
     pub has_kv_block_metrics: bool,
@@ -679,6 +775,54 @@ impl From<&NodeMetrics> for NodeSample {
             kv_fetch_waiting_to_start: n.kv_fetch_waiting_to_start,
             kv_fetch_in_progress: n.kv_fetch_in_progress,
             kv_fetch_completed_waiting: n.kv_fetch_completed_waiting,
+            // Scheduler queue breakdown
+            has_waiting_by_reason: n.has_waiting_by_reason,
+            waiting_capacity: n.requests_waiting_capacity,
+            waiting_deferred: n.requests_waiting_deferred,
+            admission_rejections_per_sec: n.admission_rejections_per_sec,
+            avg_request_preemptions: n.avg_request_preemptions,
+            prompt_tokens_cached_by_source: n
+                .prompt_tokens_cached_by_source
+                .iter()
+                .cloned()
+                .collect(),
+            model_name: n.model_name.clone(),
+            vllm_healthy: n.is_healthy,
+            is_sleeping: n.is_sleeping,
+            prompt_tokens_total: n.prompt_tokens_total,
+            generation_tokens_total: n.generation_tokens_total,
+            prompt_tokens_cached_total: n.prompt_tokens_cached_total,
+            request_success_total: n.request_success_total,
+            preemptions_total: n.preemptions_total,
+            admission_rejections_total: n.admission_rejections_total,
+            spec_decode_draft_tokens_total: n.spec_decode_draft_tokens_total,
+            spec_decode_verified_tokens_total: n.spec_decode_verified_tokens_total,
+            spec_decode_accepted_tokens_total: n.spec_decode_accepted_tokens_total,
+            external_kv_transfer_tokens_total: n.external_kv_transfer_tokens_total,
+            success_by_reason: n.success_by_reason.iter().cloned().collect(),
+            prompt_tokens_by_source: n.prompt_tokens_by_source.iter().cloned().collect(),
+            admission_rejections_by_reason: n
+                .admission_rejections_by_reason
+                .iter()
+                .cloned()
+                .collect(),
+            http_requests_by_status: n
+                .http_requests_by_status
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            avg_prefill_kv_computed: n.avg_prefill_kv_computed,
+            prompt_tokens_p50: n.win_prompt_tokens.p50,
+            prompt_tokens_p99: n.win_prompt_tokens.p99,
+            generation_tokens_p50: n.win_generation_tokens.p50,
+            generation_tokens_p99: n.win_generation_tokens.p99,
+            spec_decode_acceptance_per_pos: n
+                .spec_decode_acceptance_per_pos
+                .iter()
+                .copied()
+                .collect(),
+            extra: n.extra.clone(),
+            extra_dropped: n.extra_dropped,
             // KV block residency
             has_kv_block_metrics: n.has_kv_block_metrics,
             kv_block_lifetime_p50_ms: n.kv_block_lifetime.p50,
@@ -795,6 +939,17 @@ impl NodeSample {
         fix_f64(&mut self.kv_fetch_waiting_to_start);
         fix_f64(&mut self.kv_fetch_in_progress);
         fix_f64(&mut self.kv_fetch_completed_waiting);
+        fix_f64(&mut self.waiting_capacity);
+        fix_f64(&mut self.waiting_deferred);
+        fix_f64(&mut self.admission_rejections_per_sec);
+        fix_f64(&mut self.avg_request_preemptions);
+        fix_f64(&mut self.avg_prefill_kv_computed);
+        fix_f64(&mut self.prompt_tokens_p50);
+        fix_f64(&mut self.prompt_tokens_p99);
+        fix_f64(&mut self.generation_tokens_p50);
+        fix_f64(&mut self.generation_tokens_p99);
+        self.spec_decode_acceptance_per_pos.values_mut().for_each(fix_f64);
+        self.extra.values_mut().for_each(crate::extra::ExtraMetric::sanitize);
         // KV block residency
         fix_f64(&mut self.kv_block_lifetime_p50_ms);
         fix_f64(&mut self.kv_block_lifetime_p99_ms);

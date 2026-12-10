@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
 
 use crate::gpu::GpuScrape;
@@ -58,6 +58,22 @@ pub struct NodeMetrics {
     /// Whether the kv-fetch stage gauge is exposed (for conditional UI display).
     pub has_kv_fetch: bool,
 
+    // === Passthrough ===
+    /// `vllm:` families without a dedicated field, reduced by Prometheus
+    /// type. Keyed by `name{label="value",...}`.
+    pub extra: BTreeMap<String, crate::extra::ExtraMetric>,
+    /// Passthrough series dropped by the per-scrape bound.
+    pub extra_dropped: usize,
+
+    // === Waiting Breakdown (`vllm:num_requests_waiting_by_reason`) ===
+    /// Requests waiting for scheduling capacity.
+    pub requests_waiting_capacity: f64,
+    /// Requests deferred by transient constraints (LoRA budget, KV transfer,
+    /// blocked status).
+    pub requests_waiting_deferred: f64,
+    /// Whether the waiting-by-reason gauge is exposed (for conditional UI display).
+    pub has_waiting_by_reason: bool,
+
     // === Rates (from counters) ===
     pub prompt_tokens_total: u64,
     pub generation_tokens_total: u64,
@@ -66,6 +82,12 @@ pub struct NodeMetrics {
     pub requests_per_sec: f64,
     pub preemptions_per_sec: f64,
     pub preemptions_total: u64,
+    /// Windowed mean preemptions per finished request; held when idle.
+    pub avg_request_preemptions: f64,
+    /// Admission attempts rejected by a queue limit, per second.
+    pub admission_rejections_per_sec: f64,
+    pub admission_rejections_total: u64,
+    pub admission_rejections_by_reason: Vec<(String, u64)>,
 
     // === Cache Stats ===
     pub prefix_cache_hit_rate: f64,
@@ -74,6 +96,8 @@ pub struct NodeMetrics {
 
     // === Token Stats ===
     pub prompt_tokens_by_source: Vec<(String, u64)>,
+    /// Prefix-cache hit tokens by the cache tier that supplied them.
+    pub prompt_tokens_cached_by_source: Vec<(String, u64)>,
     pub prompt_tokens_cached_total: u64,
     pub prompt_tokens_recomputed_total: u64,
 
@@ -117,7 +141,10 @@ pub struct NodeMetrics {
     // === Speculative Decoding ===
     pub spec_decode_draft_tokens_total: u64,
     pub spec_decode_accepted_tokens_total: u64,
-    /// Windowed acceptance rate: delta(accepted) / delta(draft_tokens).
+    /// Draft tokens verified by the target model; 0 when vLLM does not export it.
+    pub spec_decode_verified_tokens_total: u64,
+    /// Windowed acceptance rate: delta(accepted) / delta(verified), falling
+    /// back to delta(draft_tokens) when vLLM does not export verified counts.
     pub spec_decode_acceptance_rate: f64,
     pub spec_decode_drafts_per_sec: f64,
     /// Per-position acceptance rate (windowed): position → rate.
@@ -234,6 +261,11 @@ impl NodeMetrics {
             kv_fetch_in_progress: 0.0,
             kv_fetch_completed_waiting: 0.0,
             has_kv_fetch: false,
+            extra: BTreeMap::new(),
+            extra_dropped: 0,
+            requests_waiting_capacity: 0.0,
+            requests_waiting_deferred: 0.0,
+            has_waiting_by_reason: false,
             prompt_tokens_total: 0,
             generation_tokens_total: 0,
             prompt_tps: 0.0,
@@ -241,10 +273,15 @@ impl NodeMetrics {
             requests_per_sec: 0.0,
             preemptions_per_sec: 0.0,
             preemptions_total: 0,
+            avg_request_preemptions: 0.0,
+            admission_rejections_per_sec: 0.0,
+            admission_rejections_total: 0,
+            admission_rejections_by_reason: Vec::new(),
             prefix_cache_hit_rate: 0.0,
             external_cache_hit_rate: 0.0,
             mm_cache_hit_rate: 0.0,
             prompt_tokens_by_source: Vec::new(),
+            prompt_tokens_cached_by_source: Vec::new(),
             prompt_tokens_cached_total: 0,
             prompt_tokens_recomputed_total: 0,
             http_qps: 0.0,
@@ -276,6 +313,7 @@ impl NodeMetrics {
             win_generation_tokens: LatencyPct::default(),
             spec_decode_draft_tokens_total: 0,
             spec_decode_accepted_tokens_total: 0,
+            spec_decode_verified_tokens_total: 0,
             spec_decode_acceptance_rate: 0.0,
             spec_decode_drafts_per_sec: 0.0,
             spec_decode_acceptance_per_pos: Vec::new(),
@@ -334,6 +372,41 @@ impl NodeMetrics {
         m.kv_fetch_waiting_to_start = s.kv_fetch_waiting_to_start;
         m.kv_fetch_in_progress = s.kv_fetch_in_progress;
         m.kv_fetch_completed_waiting = s.kv_fetch_completed_waiting;
+        m.has_waiting_by_reason = s.has_waiting_by_reason;
+        m.extra = s.extra.clone();
+        m.extra_dropped = s.extra_dropped;
+        m.model_name = s.model_name.clone();
+        m.is_sleeping = s.is_sleeping;
+        m.prompt_tokens_total = s.prompt_tokens_total;
+        m.generation_tokens_total = s.generation_tokens_total;
+        m.prompt_tokens_cached_total = s.prompt_tokens_cached_total;
+        m.request_success_total = s.request_success_total;
+        m.preemptions_total = s.preemptions_total;
+        m.admission_rejections_total = s.admission_rejections_total;
+        m.spec_decode_draft_tokens_total = s.spec_decode_draft_tokens_total;
+        m.spec_decode_verified_tokens_total = s.spec_decode_verified_tokens_total;
+        m.spec_decode_accepted_tokens_total = s.spec_decode_accepted_tokens_total;
+        m.external_kv_transfer_tokens_total = s.external_kv_transfer_tokens_total;
+        m.avg_prefill_kv_computed = s.avg_prefill_kv_computed;
+        m.win_prompt_tokens.p50 = s.prompt_tokens_p50;
+        m.win_prompt_tokens.p99 = s.prompt_tokens_p99;
+        m.win_generation_tokens.p50 = s.generation_tokens_p50;
+        m.win_generation_tokens.p99 = s.generation_tokens_p99;
+        let pairs = |map: &BTreeMap<String, u64>| -> Vec<(String, u64)> {
+            map.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        m.success_by_reason = pairs(&s.success_by_reason);
+        m.prompt_tokens_by_source = pairs(&s.prompt_tokens_by_source);
+        m.admission_rejections_by_reason = pairs(&s.admission_rejections_by_reason);
+        m.http_requests_by_status =
+            s.http_requests_by_status.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        m.spec_decode_acceptance_per_pos =
+            s.spec_decode_acceptance_per_pos.iter().map(|(k, v)| (*k, *v)).collect();
+        m.requests_waiting_capacity = s.waiting_capacity;
+        m.requests_waiting_deferred = s.waiting_deferred;
+        m.admission_rejections_per_sec = s.admission_rejections_per_sec;
+        m.avg_request_preemptions = s.avg_request_preemptions;
+        m.prompt_tokens_cached_by_source = pairs(&s.prompt_tokens_cached_by_source);
         m.generation_tps = s.generation_tps;
         m.prompt_tps = s.prompt_tps;
         m.requests_per_sec = s.requests_per_sec;
@@ -599,6 +672,13 @@ impl NodeMetrics {
         m.kv_fetch_in_progress = ranks.iter().map(|r| r.kv_fetch_in_progress).sum();
         m.kv_fetch_completed_waiting = ranks.iter().map(|r| r.kv_fetch_completed_waiting).sum();
         m.has_kv_fetch = ranks.iter().any(|r| r.has_kv_fetch);
+        m.requests_waiting_capacity = ranks.iter().map(|r| r.requests_waiting_capacity).sum();
+        m.requests_waiting_deferred = ranks.iter().map(|r| r.requests_waiting_deferred).sum();
+        m.has_waiting_by_reason = ranks.iter().any(|r| r.has_waiting_by_reason);
+        m.extra = crate::extra::merge(ranks.iter().map(|r| &r.extra));
+        m.extra_dropped = ranks.iter().map(|r| r.extra_dropped).sum();
+        m.admission_rejections_per_sec = ranks.iter().map(|r| r.admission_rejections_per_sec).sum();
+        m.admission_rejections_total = ranks.iter().map(|r| r.admission_rejections_total).sum();
         m.prompt_tps = ranks.iter().map(|r| r.prompt_tps).sum();
         m.generation_tps = ranks.iter().map(|r| r.generation_tps).sum();
         m.requests_per_sec = ranks.iter().map(|r| r.requests_per_sec).sum();
@@ -615,6 +695,8 @@ impl NodeMetrics {
             ranks.iter().map(|r| r.spec_decode_draft_tokens_total).sum();
         m.spec_decode_accepted_tokens_total =
             ranks.iter().map(|r| r.spec_decode_accepted_tokens_total).sum();
+        m.spec_decode_verified_tokens_total =
+            ranks.iter().map(|r| r.spec_decode_verified_tokens_total).sum();
         m.spec_decode_drafts_per_sec = ranks.iter().map(|r| r.spec_decode_drafts_per_sec).sum();
 
         // NIXL: counters sum, throughput sums (per-host total)
@@ -655,6 +737,7 @@ impl NodeMetrics {
         m.avg_prompt_tokens = avg(|r| r.avg_prompt_tokens);
         m.avg_generation_tokens = avg(|r| r.avg_generation_tokens);
         m.avg_prefill_kv_computed = avg(|r| r.avg_prefill_kv_computed);
+        m.avg_request_preemptions = avg(|r| r.avg_request_preemptions);
 
         // Optional gauges: average if any rank reports a value
         let avg_opt = |f: fn(&NodeMetrics) -> Option<f64>| -> Option<f64> {
@@ -757,6 +840,8 @@ impl NodeMetrics {
         };
         m.success_by_reason = sum_by_key(|r| &r.success_by_reason);
         m.prompt_tokens_by_source = sum_by_key(|r| &r.prompt_tokens_by_source);
+        m.prompt_tokens_cached_by_source = sum_by_key(|r| &r.prompt_tokens_cached_by_source);
+        m.admission_rejections_by_reason = sum_by_key(|r| &r.admission_rejections_by_reason);
 
         // Sleep: any rank sleeping → host shows sleeping; if no rank reports, None
         let sleep_vals: Vec<bool> = ranks.iter().filter_map(|r| r.is_sleeping).collect();
@@ -1030,6 +1115,10 @@ pub fn regroup_dp_engines(nodes: &mut [NodeMetrics], ever_healthy: &HashSet<Stri
                 folded.http_requests_by_status = head_row.http_requests_by_status.clone();
                 folded.server_load = head_row.server_load;
                 folded.is_sleeping = head_row.is_sleeping;
+                // Passthrough series are reduced for the endpoint as a whole
+                // and are not split by engine, so they stay with the head.
+                folded.extra = head_row.extra.clone();
+                folded.extra_dropped = head_row.extra_dropped;
             }
             folded.recompute_mfu();
             nodes[i] = folded;
@@ -1047,6 +1136,7 @@ struct RateState {
     gen_rate: RateCalc,
     req_rate: RateCalc,
     preempt_rate: RateCalc,
+    admission_reject_rate: RateCalc,
     http_rate: RateCalc,
     /// Windowed ratio of non-2xx HTTP responses. Cumulative `1 - ok/total`
     /// hides recent error spikes once total volume is large; this version
@@ -1069,6 +1159,7 @@ struct RateState {
     prev_avg_generation_tokens: f64,
     prev_iteration_tokens_mean: f64,
     prev_avg_prefill_kv_computed: f64,
+    prev_avg_request_preemptions: f64,
 }
 
 impl RateState {
@@ -1079,6 +1170,7 @@ impl RateState {
             gen_rate: RateCalc::new(),
             req_rate: RateCalc::new(),
             preempt_rate: RateCalc::new(),
+            admission_reject_rate: RateCalc::new(),
             http_rate: RateCalc::new(),
             http_err_ratio: RatioCalc::new(),
             cache_ratio: RatioCalc::new(),
@@ -1097,6 +1189,7 @@ impl RateState {
             prev_avg_generation_tokens: 0.0,
             prev_iteration_tokens_mean: 0.0,
             prev_avg_prefill_kv_computed: 0.0,
+            prev_avg_request_preemptions: 0.0,
         }
     }
 
@@ -1116,6 +1209,19 @@ impl RateState {
             self.req_rate.update(scrape.request_success_total, now).unwrap_or(0.0);
         let preemptions_per_sec =
             self.preempt_rate.update(scrape.num_preemptions_total, now).unwrap_or(0.0);
+        let extra = crate::extra::reduce(
+            &scrape.extra,
+            self.prev_scrape.as_ref().map(|prev| {
+                (
+                    &prev.extra,
+                    now.duration_since(prev.scraped_at).as_secs_f64(),
+                )
+            }),
+        );
+        let admission_rejections_per_sec = self
+            .admission_reject_rate
+            .update(scrape.admission_rejections_total, now)
+            .unwrap_or(0.0);
         let prefix_cache_hit_rate = self
             .cache_ratio
             .update(
@@ -1138,19 +1244,34 @@ impl RateState {
             .spec_draft_rate
             .update(scrape.spec_decode_num_drafts_total, now)
             .unwrap_or(0.0);
+        // Acceptance is measured against the draft tokens the target model
+        // actually verified. Newer vLLM counts skipped and grammar-rejected
+        // tokens as drafted, so the draft count would understate the rate; it
+        // remains the denominator only for servers without a verified count.
+        let spec_decode_verified_or_drafted = if scrape.has_spec_decode_verified {
+            scrape.spec_decode_num_verified_tokens_total
+        } else {
+            scrape.spec_decode_num_draft_tokens_total
+        };
         let spec_decode_acceptance_rate = self
             .spec_accept_ratio
             .update(
                 scrape.spec_decode_num_accepted_tokens_total,
-                scrape.spec_decode_num_draft_tokens_total,
+                spec_decode_verified_or_drafted,
             )
             .unwrap_or(0.0);
-        // Per-position acceptance rate: accepted_per_pos[i] / num_drafts
+        // Per-position acceptance rate: accepted_per_pos[i] / verified_per_pos[i],
+        // or accepted_per_pos[i] / num_drafts without per-position verified counts.
         let mut spec_decode_acceptance_per_pos: Vec<(u32, f64)> = Vec::new();
         let drafts = scrape.spec_decode_num_drafts_total;
         for &(pos, accepted) in &scrape.spec_decode_accepted_per_pos {
+            let denominator = scrape
+                .spec_decode_verified_per_pos
+                .iter()
+                .find(|&&(p, _)| p == pos)
+                .map_or(drafts, |&(_, verified)| verified);
             let calc = self.spec_accept_per_pos.entry(pos).or_default();
-            if let Some(rate) = calc.update(accepted, drafts) {
+            if let Some(rate) = calc.update(accepted, denominator) {
                 spec_decode_acceptance_per_pos.push((pos, rate));
             }
         }
@@ -1206,6 +1327,12 @@ impl RateState {
             .delta_mean(&scrape.request_prompt_tokens, |s| &s.request_prompt_tokens)
             .unwrap_or(self.prev_avg_prompt_tokens);
         self.prev_avg_prompt_tokens = avg_prompt_tokens;
+        let avg_request_preemptions = self
+            .delta_mean(&scrape.request_num_preemptions, |s| {
+                &s.request_num_preemptions
+            })
+            .unwrap_or(self.prev_avg_request_preemptions);
+        self.prev_avg_request_preemptions = avg_request_preemptions;
         let avg_generation_tokens = self
             .delta_mean(&scrape.request_generation_tokens, |s| {
                 &s.request_generation_tokens
@@ -1330,6 +1457,11 @@ impl RateState {
             kv_fetch_in_progress: scrape.kv_fetch_in_progress,
             kv_fetch_completed_waiting: scrape.kv_fetch_completed_waiting,
             has_kv_fetch: scrape.has_kv_fetch,
+            extra,
+            extra_dropped: scrape.extra.dropped,
+            requests_waiting_capacity: scrape.waiting_capacity,
+            requests_waiting_deferred: scrape.waiting_deferred,
+            has_waiting_by_reason: scrape.has_waiting_by_reason,
             prompt_tokens_total: scrape.prompt_tokens_total,
             generation_tokens_total: scrape.generation_tokens_total,
             prompt_tps,
@@ -1337,10 +1469,15 @@ impl RateState {
             requests_per_sec,
             preemptions_per_sec,
             preemptions_total: scrape.num_preemptions_total,
+            avg_request_preemptions,
+            admission_rejections_per_sec,
+            admission_rejections_total: scrape.admission_rejections_total,
+            admission_rejections_by_reason: scrape.admission_rejections_by_reason.clone(),
             prefix_cache_hit_rate,
             external_cache_hit_rate,
             mm_cache_hit_rate,
             prompt_tokens_by_source: scrape.prompt_tokens_by_source.clone(),
+            prompt_tokens_cached_by_source: scrape.prompt_tokens_cached_by_source.clone(),
             prompt_tokens_cached_total: scrape.prompt_tokens_cached_total,
             prompt_tokens_recomputed_total: scrape.prompt_tokens_recomputed_total,
             http_qps,
@@ -1372,6 +1509,7 @@ impl RateState {
             win_generation_tokens,
             spec_decode_draft_tokens_total: scrape.spec_decode_num_draft_tokens_total,
             spec_decode_accepted_tokens_total: scrape.spec_decode_num_accepted_tokens_total,
+            spec_decode_verified_tokens_total: scrape.spec_decode_num_verified_tokens_total,
             spec_decode_acceptance_rate,
             spec_decode_drafts_per_sec,
             spec_decode_acceptance_per_pos,
@@ -1425,6 +1563,8 @@ impl RateState {
         prev.engine_scrapes.clear();
         prev.http_requests_by_status.clear();
         prev.prompt_tokens_by_source.clear();
+        prev.prompt_tokens_cached_by_source.clear();
+        prev.admission_rejections_by_reason.clear();
         self.prev_scrape = Some(prev);
         metrics
     }
@@ -2005,7 +2145,21 @@ mod tests {
             // Different port — untouched bystander.
             NodeMetrics::offline("p13:8001".into()),
         ];
+        let corrupted = crate::extra::ExtraMetric::Counter {
+            total: 3.0,
+            per_sec: 0.0,
+        };
+        nodes[1].extra.insert("vllm:corrupted_requests".into(), corrupted.clone());
+        nodes[1].extra_dropped = 2;
         regroup_dp_engines(&mut nodes, &HashSet::new());
+
+        // Endpoint-level passthrough series stay on the head only.
+        assert_eq!(
+            nodes[1].extra.get("vllm:corrupted_requests"),
+            Some(&corrupted)
+        );
+        assert_eq!(nodes[1].extra_dropped, 2);
+        assert!(nodes[0].extra.is_empty());
 
         // Every group member is now healthy with 4 engines.
         for (i, expect_ranks) in [(1, 0..4), (2, 4..8), (0, 8..12), (3, 12..16)] {
@@ -2099,5 +2253,84 @@ mod tests {
         assert_eq!(nodes[0].engine_metrics.as_ref().unwrap().len(), 4);
         assert_eq!(nodes[1].engine_metrics.as_ref().unwrap().len(), 4);
         assert!(!nodes[2].is_healthy);
+    }
+
+    /// Two scrapes one second apart with the given spec-decode counters.
+    fn spec_decode_scrapes(fill: impl Fn(&mut VllmScrape, u64)) -> (VllmScrape, VllmScrape) {
+        let mut first = VllmScrape::default();
+        fill(&mut first, 1);
+        let mut second = VllmScrape {
+            scraped_at: first.scraped_at + std::time::Duration::from_secs(1),
+            ..VllmScrape::default()
+        };
+        fill(&mut second, 2);
+        (first, second)
+    }
+
+    #[test]
+    fn acceptance_rate_uses_verified_tokens_when_exported() {
+        // Per window: 1000 drafted, 800 verified, 600 accepted.
+        let (first, second) = spec_decode_scrapes(|s, n| {
+            s.spec_decode_num_drafts_total = 200 * n;
+            s.spec_decode_num_draft_tokens_total = 1000 * n;
+            s.spec_decode_num_verified_tokens_total = 800 * n;
+            s.has_spec_decode_verified = true;
+            s.spec_decode_num_accepted_tokens_total = 600 * n;
+            s.spec_decode_accepted_per_pos = vec![(0, 150 * n), (1, 60 * n)];
+            s.spec_decode_verified_per_pos = vec![(0, 200 * n), (1, 120 * n)];
+        });
+        let mut state = RateState::new();
+        state.compute("192.0.2.1:8000", &first, None);
+        let m = state.compute("192.0.2.1:8000", &second, None);
+
+        assert!((m.spec_decode_acceptance_rate - 0.75).abs() < 1e-9);
+        assert_eq!(m.spec_decode_verified_tokens_total, 1600);
+        assert_eq!(m.spec_decode_acceptance_per_pos.len(), 2);
+        assert!((m.spec_decode_acceptance_per_pos[0].1 - 0.75).abs() < 1e-9);
+        assert!((m.spec_decode_acceptance_per_pos[1].1 - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn acceptance_rate_falls_back_to_draft_tokens_without_verified_count() {
+        let (first, second) = spec_decode_scrapes(|s, n| {
+            s.spec_decode_num_drafts_total = 200 * n;
+            s.spec_decode_num_draft_tokens_total = 1000 * n;
+            s.spec_decode_num_accepted_tokens_total = 600 * n;
+            s.spec_decode_accepted_per_pos = vec![(0, 150 * n)];
+        });
+        let mut state = RateState::new();
+        state.compute("192.0.2.1:8000", &first, None);
+        let m = state.compute("192.0.2.1:8000", &second, None);
+
+        assert!((m.spec_decode_acceptance_rate - 0.6).abs() < 1e-9);
+        assert!((m.spec_decode_acceptance_per_pos[0].1 - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn admission_rejections_and_request_preemptions_are_windowed() {
+        let hist = |count: u64, sum: f64| crate::histogram::HistogramSnapshot {
+            buckets: vec![(f64::INFINITY, count)],
+            sum,
+            count,
+        };
+        let first = VllmScrape {
+            admission_rejections_total: 10,
+            request_num_preemptions: hist(100, 20.0),
+            ..VllmScrape::default()
+        };
+        let second = VllmScrape {
+            scraped_at: first.scraped_at + std::time::Duration::from_secs(2),
+            admission_rejections_total: 16,
+            request_num_preemptions: hist(110, 25.0),
+            ..VllmScrape::default()
+        };
+
+        let mut state = RateState::new();
+        state.compute("192.0.2.1:8000", &first, None);
+        let m = state.compute("192.0.2.1:8000", &second, None);
+
+        assert!((m.admission_rejections_per_sec - 3.0).abs() < 1e-9);
+        assert_eq!(m.admission_rejections_total, 16);
+        assert!((m.avg_request_preemptions - 0.5).abs() < 1e-9);
     }
 }

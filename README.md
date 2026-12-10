@@ -14,6 +14,8 @@ Lightweight terminal dashboard for monitoring vLLM inference clusters. Monitor o
 - **Windowed metrics** — delta histograms show recent latency and token distribution, not all-time averages
 - **Dev mode actions** — sleep/wake engines, reset prefix cache (single node or cluster-wide)
 - **Report export** — collect time-series data and generate HTML (with interactive SVG charts) or JSON reports
+- **Summary for automation** — a compact JSON digest of a collection: per-node statistics, counter increases, series that stayed zero, outliers
+- **Passthrough** — every `vllm:` metric family without dedicated support still reaches the JSON report, reduced by its Prometheus type
 - **Replay** — replay collected JSON reports in the TUI with pause/speed controls
 - **Config diff** — compare vLLM config between nodes side-by-side in the TUI
 - **Slurm integration** — auto-discovers nodes from `SLURM_JOB_NODELIST` or `squeue`
@@ -238,6 +240,12 @@ vmon collect 192.0.2.1 -d 1h -i 5s -o metrics.json
 # Include Mooncake Store samples in the JSON output
 vmon collect 192.0.2.1 -d 5m --mooncake=192.0.2.1:9003 -o metrics.json
 
+# Also write a compact summary of the run (statistics instead of samples)
+vmon collect 192.0.2.1 -d 5m -o metrics.json --summary summary.json
+
+# Summarize a report collected earlier
+vmon summary metrics.json
+
 # Restrict to a subset of fields (see `--list-metrics` for all names)
 vmon collect 192.0.2.1 -d 5m --metrics generation_tps,itl_p99_ms,kv_cache -o metrics.json
 
@@ -265,6 +273,13 @@ vmon collect 192.0.2.1 -d 5m -o metrics.json \
 
 The HTML report is a self-contained single file with interactive SVG charts that work offline, without external JavaScript libraries. Click a legend entry to toggle a series; hover over a chart or use the arrow keys to inspect samples.
 When `--raw-capture-config` is set, vmon also writes one JSON object per scrape per node and capture rule containing the matched raw Prometheus metric families, without parsing or aggregating them into report metrics. Each JSONL entry includes `unix_secs`, the scraped `node` target, the capture `name`, and the rendered Prometheus text in `metrics`.
+
+The JSON report is the complete output: every field shown in the TUI is in it, along with cumulative totals and labeled breakdowns (finish reasons, prompt-token sources, cache tiers). `--summary` and `vmon summary` condense a collection into per-node statistics (`mean`, `min`, `p50`, `p95`, `max` and when the maximum occurred), the increase of each cumulative counter, the series that never left zero, and peaks far above their series' mean. Its `alerts` list reports what went wrong rather than what varied: requests with NaN logits (`vllm:corrupted_requests`, exported when vLLM runs with `VLLM_COMPUTE_NANS_IN_LOGITS=1`), admission rejections, preemptions, HTTP errors, and a node that stopped answering or disappeared. Latency fields are zero in intervals where no request finished, so the summary computes their statistics over the remaining intervals. A node's first sample has no earlier scrape to difference against and counts toward the totals only.
+
+`vllm:` metric families that vmon has no dedicated field for appear under `extra` in each node sample, keyed `name{label="value",...}` with the `engine` and `model_name` labels combined away. They are reduced by Prometheus type alone: a gauge reports `sum` and `mean` across engines, a counter reports `total` and `per_sec`, and a histogram reports `count`, `mean`, `p50`, `p90` and `p99` of the last interval in the metric's own unit. `*_info` families are omitted, and at most 256 series are kept per scrape (`extra_dropped` counts the rest).
+
+`skills/vmon/SKILL.md` describes the report and its field semantics for coding agents.
+
 `--mooncake-raw-output` has been removed; migrate to a one-rule `raw-captures.toml` file using the `mooncake` example above.
 
 ### `vmon replay` — Replay collected data
@@ -363,11 +378,11 @@ vmon reads from the vLLM `/metrics` Prometheus endpoint and computes:
 | Category | Metrics |
 |----------|---------|
 | Throughput | Generation tokens/s, Prefill tokens/s, Requests/s |
-| Runtime | Requests running/waiting, KV cache usage, Preemptions |
+| Runtime | Requests running/waiting (waiting split into capacity / deferred), KV cache usage, Preemptions (total and per request), Admission rejections |
 | Latency | TTFT, ITL, E2E, Queue time, Prefill time, Decode time, Inference time, TPOT (mean / p50 / p90 / p99, windowed + cumulative) |
-| Cache | Prefix cache hit rate, External cache hit rate, Multi-modal cache hit rate (External hit gets a top-table `Ext%` sparkline alongside `Cache%` in NIXL / PD-disaggregated deployments) |
+| Cache | Prefix cache hit rate, cached tokens by supplying tier, External cache hit rate, Multi-modal cache hit rate (External hit gets a top-table `Ext%` sparkline alongside `Cache%` in NIXL / PD-disaggregated deployments) |
 | KV Residency | Block lifetime, idle-before-evict, reuse gap (p50/p99) (requires `--kv-cache-metrics` on vLLM) |
-| Spec Decode | Acceptance rate, drafts/s, draft/accepted token totals (auto-detected when speculative decoding is enabled) |
+| Spec Decode | Acceptance rate (accepted / verified, or accepted / drafted on vLLM versions without a verified count), drafts/s, draft/verified/accepted token totals (auto-detected when speculative decoding is enabled) |
 | Performance | MFU%, estimated FLOPs/s, memory read/write bandwidth per GPU (requires `--enable-mfu-metrics` on vLLM) |
 | NIXL Transfers | Transfer/post latency (p50/p99), avg bytes/descriptors, failed transfers/notifications, expired KV (auto-detected with NIXL connector) |
 | HTTP | QPS, Error rate, Status code breakdown |
