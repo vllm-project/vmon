@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compact statistical summary of a collection, for readers that want the
+//! shape of a run without walking every sample.
+//!
+//! The summary is derived from the serialized [`NodeSample`], so every scalar
+//! field of the report is covered without a per-field list here.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::collector::{NodeSample, TimeSample};
+
+/// Minimum number of observations before a series is checked for outliers.
+const OUTLIER_MIN_SAMPLES: usize = 10;
+/// A peak this many standard deviations above the mean is reported.
+const OUTLIER_SIGMA: f64 = 4.0;
+/// Outliers reported per node, strongest first.
+const MAX_OUTLIERS: usize = 8;
+
+/// Field groups that exist only with an optional feature, as (field prefix,
+/// name reported under `absent_features`). Their fields are zero on every
+/// server without the feature, which says nothing about the run.
+const FEATURE_GROUPS: &[(&str, &str)] = &[
+    ("dynamo_", "dynamo"),
+    ("nixl_", "nixl"),
+    ("kv_fetch_", "kv_fetch"),
+    ("kv_block_", "kv_block_metrics"),
+];
+
+/// Passthrough key of vLLM's NaN-logits counter. The server exports it only
+/// when started with `VLLM_COMPUTE_NANS_IN_LOGITS=1`.
+const CORRUPTED_REQUESTS: &str = "vllm:corrupted_requests";
+
+/// Observations of one series: (elapsed seconds, value).
+type Series = Vec<(f64, f64)>;
+
+#[derive(Default)]
+struct NodeSeries {
+    present: usize,
+    /// Index of the first collection sample the node appeared in.
+    first_index: usize,
+    vllm_unhealthy: usize,
+    /// Optional features seen on any sample, by `FEATURE_GROUPS` name.
+    features: Vec<&'static str>,
+    model_name: String,
+    /// Windowed and instantaneous scalars.
+    metrics: BTreeMap<String, Series>,
+    /// Cumulative scalars (`*_total`).
+    totals: BTreeMap<String, Series>,
+    /// Latest value of each labeled counter map, such as finish reasons.
+    breakdowns: BTreeMap<String, Value>,
+    /// Passthrough series: key → field → observations.
+    extra: BTreeMap<String, BTreeMap<String, Series>>,
+}
+
+/// Summarize a collection as a JSON document.
+///
+/// Per node it reports, for each scalar series, the mean, extremes, median,
+/// 95th percentile and last value; for cumulative counters the last value and
+/// the increase over the collection; the series that never left zero; and the
+/// peaks that stand far above their series' mean; and `alerts`, the conditions
+/// that mean something went wrong rather than merely varied. Latency fields (`*_ms`) are
+/// zero whenever no request finished in a window, so their statistics cover
+/// only the windows that had observations. A node's first sample has no
+/// earlier scrape to difference against, so its rates are zero and its
+/// histograms cover everything since server start; it counts toward totals
+/// but not toward the statistics.
+pub fn summarize(samples: &[TimeSample]) -> Value {
+    let mut nodes: BTreeMap<String, NodeSeries> = BTreeMap::new();
+    for (index, sample) in samples.iter().enumerate() {
+        for (addr, node) in &sample.nodes {
+            nodes.entry(addr.clone()).or_default().record(index, sample.elapsed_secs, node);
+        }
+    }
+
+    let duration = samples.last().map(|s| s.elapsed_secs).unwrap_or(0.0);
+    let mut gaps: Vec<f64> =
+        samples.windows(2).map(|w| w[1].elapsed_secs - w[0].elapsed_secs).collect();
+    gaps.sort_by(f64::total_cmp);
+    let interval = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+
+    let nodes: Map<String, Value> = nodes
+        .into_iter()
+        .map(|(addr, series)| (addr, series.finish(samples.len())))
+        .collect();
+    json!({
+        "duration_secs": round(duration),
+        "sample_count": samples.len(),
+        "interval_secs": round(interval),
+        "nodes": nodes,
+    })
+}
+
+impl NodeSeries {
+    fn record(&mut self, index: usize, elapsed: f64, node: &NodeSample) {
+        let first = self.present == 0;
+        if first {
+            self.first_index = index;
+        }
+        self.present += 1;
+        if !node.vllm_healthy {
+            self.vllm_unhealthy += 1;
+        }
+        for (present, name) in [
+            (node.has_dynamo_config, "dynamo"),
+            (node.has_nixl, "nixl"),
+            (node.has_kv_fetch, "kv_fetch"),
+            (node.has_kv_block_metrics, "kv_block_metrics"),
+        ] {
+            if present && !self.features.contains(&name) {
+                self.features.push(name);
+            }
+        }
+        if !node.model_name.is_empty() {
+            self.model_name.clone_from(&node.model_name);
+        }
+        let mut sanitized = node.clone();
+        sanitized.sanitize();
+        let Ok(Value::Object(fields)) = serde_json::to_value(&sanitized) else {
+            return;
+        };
+        for (key, value) in fields {
+            match value {
+                Value::Number(n) => {
+                    let Some(v) = n.as_f64() else { continue };
+                    if key.ends_with("_total") {
+                        self.totals.entry(key).or_default().push((elapsed, v));
+                    } else if !first {
+                        self.metrics.entry(key).or_default().push((elapsed, v));
+                    }
+                }
+                Value::Object(map) if key == "extra" => {
+                    for (series_key, metric) in map {
+                        let Value::Object(metric) = metric else {
+                            continue;
+                        };
+                        // A histogram window without observations reports
+                        // zeros; leave it out instead of averaging it in.
+                        if metric.get("count").and_then(Value::as_u64) == Some(0) {
+                            continue;
+                        }
+                        let fields = self.extra.entry(series_key).or_default();
+                        for (field, v) in metric {
+                            if first && field != "total" {
+                                continue;
+                            }
+                            if let Some(v) = v.as_f64() {
+                                fields.entry(field).or_default().push((elapsed, v));
+                            }
+                        }
+                    }
+                }
+                // Labeled counter maps: the latest value is the useful one.
+                Value::Object(map) if map.values().all(Value::is_number) => {
+                    self.breakdowns.insert(key, Value::Object(map));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Conditions that indicate a problem, each from a signal that needs no
+    /// interpretation: a counter of bad events moved, or the node went away.
+    fn alerts(&self, total_samples: usize) -> Vec<Value> {
+        let mut alerts = Vec::new();
+        // Requests whose logits contained NaN. Earlier ones matter too: on
+        // stateful models the corrupted state outlives the request.
+        let corrupted = self.extra.get(CORRUPTED_REQUESTS).and_then(|f| f.get("total"));
+        alerts.extend(corrupted.and_then(|s| counter_alert("corrupted_requests", s, true)));
+        for (name, field) in [
+            ("admission_rejections", "admission_rejections_total"),
+            ("preemptions", "preemptions_total"),
+        ] {
+            let series = self.totals.get(field);
+            alerts.extend(series.and_then(|s| counter_alert(name, s, false)));
+        }
+        if let Some(errors) = self.metrics.get("http_error_rate") {
+            if let Some(&(first_at, _)) = errors.iter().find(|&&(_, v)| v > 0.0) {
+                let max = errors.iter().map(|&(_, v)| v).fold(0.0, f64::max);
+                alerts.push(json!({
+                    "alert": "http_errors",
+                    "max_error_rate": round(max),
+                    "first_at_secs": round(first_at),
+                }));
+            }
+        }
+        if self.vllm_unhealthy > 0 {
+            alerts.push(json!({ "alert": "vllm_unhealthy", "samples": self.vllm_unhealthy }));
+        }
+        // Absence before the first appearance is start-up; after it, the node
+        // dropped out of the collection.
+        let expected = total_samples.saturating_sub(self.first_index);
+        if expected > self.present {
+            alerts.push(json!({ "alert": "node_missing", "samples": expected - self.present }));
+        }
+        alerts
+    }
+
+    fn finish(self, total_samples: usize) -> Value {
+        let alerts = self.alerts(total_samples);
+        let mut always_zero: Vec<String> = Vec::new();
+        let mut outliers: Vec<(f64, Value)> = Vec::new();
+        let mut metrics = Map::new();
+        for (name, mut series) in self.metrics {
+            if name.ends_with("_ms") {
+                series.retain(|&(_, v)| v != 0.0);
+            }
+            match stats(&series) {
+                Some(stats) => {
+                    outliers.extend(stats.outlier(&name));
+                    metrics.insert(name, stats.to_json());
+                }
+                None => always_zero.push(name),
+            }
+        }
+
+        let mut totals = Map::new();
+        for (name, series) in self.totals {
+            let (Some(first), Some(last)) = (series.first(), series.last()) else {
+                continue;
+            };
+            if last.1 == 0.0 {
+                always_zero.push(name);
+                continue;
+            }
+            // A smaller last value means the server restarted mid-collection.
+            let increase = (last.1 >= first.1).then_some(last.1 - first.1);
+            totals.insert(name, json!({ "last": last.1, "increase": increase }));
+        }
+
+        let mut extra = Map::new();
+        for (key, fields) in self.extra {
+            let mut entry = Map::new();
+            for (field, series) in fields {
+                if field == "total" {
+                    if let (Some(first), Some(last)) = (series.first(), series.last()) {
+                        let increase = (last.1 >= first.1).then_some(last.1 - first.1);
+                        entry.insert(field, json!({ "last": last.1, "increase": increase }));
+                    }
+                } else if let Some(stats) = stats(&series) {
+                    outliers.extend(stats.outlier(&format!("{key}.{field}")));
+                    entry.insert(field, stats.to_json());
+                }
+            }
+            if entry.is_empty() {
+                always_zero.push(key);
+            } else {
+                extra.insert(key, Value::Object(entry));
+            }
+        }
+
+        // Fields of features the server does not have are absent, not zero.
+        let absent_features: Vec<&str> = FEATURE_GROUPS
+            .iter()
+            .filter(|(_, name)| !self.features.contains(name))
+            .map(|&(_, name)| name)
+            .collect();
+        always_zero.retain(|field| {
+            !FEATURE_GROUPS
+                .iter()
+                .any(|(prefix, name)| field.starts_with(prefix) && absent_features.contains(name))
+        });
+
+        outliers.sort_by(|a, b| b.0.total_cmp(&a.0));
+        outliers.truncate(MAX_OUTLIERS);
+        always_zero.sort();
+
+        json!({
+            "model_name": self.model_name,
+            "samples": self.present,
+            "missing_samples": total_samples.saturating_sub(self.present),
+            "vllm_unhealthy_samples": self.vllm_unhealthy,
+            "alerts": alerts,
+            "metrics": metrics,
+            "totals": totals,
+            "breakdowns": self.breakdowns,
+            "extra": extra,
+            "always_zero": always_zero,
+            "absent_features": absent_features,
+            "outliers": outliers.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Alert on a cumulative counter of bad events that increased during the
+/// collection. With `include_earlier`, a counter that was already non-zero
+/// when the collection started is reported as well.
+fn counter_alert(name: &str, series: &[(f64, f64)], include_earlier: bool) -> Option<Value> {
+    let (first, last) = (series.first()?, series.last()?);
+    // A smaller value means the server restarted; what it shows now is new.
+    let increase = if last.1 >= first.1 {
+        last.1 - first.1
+    } else {
+        last.1
+    };
+    if increase <= 0.0 && !(include_earlier && last.1 > 0.0) {
+        return None;
+    }
+    let first_increase_at = series.iter().find(|&&(_, v)| v != first.1).map(|&(at, _)| round(at));
+    Some(json!({
+        "alert": name,
+        "total": last.1,
+        "increase": increase,
+        "first_increase_at_secs": first_increase_at,
+    }))
+}
+
+struct Stats {
+    n: usize,
+    mean: f64,
+    stddev: f64,
+    min: f64,
+    max: f64,
+    max_at_secs: f64,
+    p50: f64,
+    p95: f64,
+    last: f64,
+}
+
+/// Statistics of a series, or `None` when it is empty or never left zero.
+fn stats(series: &[(f64, f64)]) -> Option<Stats> {
+    let last = series.last()?.1;
+    if series.iter().all(|&(_, v)| v == 0.0) {
+        return None;
+    }
+    let n = series.len();
+    let mean = series.iter().map(|&(_, v)| v).sum::<f64>() / n as f64;
+    let variance = series.iter().map(|&(_, v)| (v - mean).powi(2)).sum::<f64>() / n as f64;
+    let (max_at_secs, max) = series.iter().copied().fold((0.0, f64::NEG_INFINITY), |best, cur| {
+        if cur.1 > best.1 { cur } else { best }
+    });
+    let mut sorted: Vec<f64> = series.iter().map(|&(_, v)| v).collect();
+    sorted.sort_by(f64::total_cmp);
+    // Nearest-rank percentile.
+    let pct = |q: f64| sorted[((q * n as f64).ceil() as usize).clamp(1, n) - 1];
+    Some(Stats {
+        n,
+        mean,
+        stddev: variance.sqrt(),
+        min: sorted[0],
+        max,
+        max_at_secs,
+        p50: pct(0.5),
+        p95: pct(0.95),
+        last,
+    })
+}
+
+impl Stats {
+    fn to_json(&self) -> Value {
+        json!({
+            "n": self.n,
+            "mean": round(self.mean),
+            "min": round(self.min),
+            "p50": round(self.p50),
+            "p95": round(self.p95),
+            "max": round(self.max),
+            "max_at_secs": round(self.max_at_secs),
+            "last": round(self.last),
+        })
+    }
+
+    /// The series' peak, when it stands far above the mean, with its score.
+    fn outlier(&self, name: &str) -> Option<(f64, Value)> {
+        if self.n < OUTLIER_MIN_SAMPLES || self.stddev <= 0.0 {
+            return None;
+        }
+        let sigma = (self.max - self.mean) / self.stddev;
+        (sigma >= OUTLIER_SIGMA).then(|| {
+            (
+                sigma,
+                json!({
+                    "metric": name,
+                    "at_secs": round(self.max_at_secs),
+                    "value": round(self.max),
+                    "mean": round(self.mean),
+                    "sigma": round(sigma),
+                }),
+            )
+        })
+    }
+}
+
+/// Round a statistic to six significant digits; the summary is for reading,
+/// not replay. Cumulative totals are reported exactly.
+fn round(v: f64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return 0.0;
+    }
+    let scale = 10f64.powi(5 - v.abs().log10().floor() as i32);
+    (v * scale).round() / scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use vmon_core::extra::ExtraMetric;
+
+    const NODE: &str = "192.0.2.1:8000";
+
+    fn sample(elapsed: f64, node: Option<NodeSample>) -> TimeSample {
+        TimeSample {
+            elapsed_secs: elapsed,
+            timestamp_ms: 0,
+            nodes: node.map(|n| (NODE.to_string(), n)).into_iter().collect::<HashMap<_, _>>(),
+            mooncake: None,
+            mooncakes: Vec::new(),
+        }
+    }
+
+    fn node(i: u64) -> NodeSample {
+        let mut n = NodeSample {
+            vllm_healthy: true,
+            model_name: "example-model".to_string(),
+            running: 8.0,
+            // One window without finished requests, and one latency spike.
+            ttft_p50_ms: match i {
+                3 => 0.0,
+                15 => 5000.0,
+                _ => 100.0,
+            },
+            generation_tps: if i == 15 { 9000.0 } else { 1000.0 + i as f64 },
+            generation_tokens_total: 1_000 + 500 * i,
+            ..NodeSample::default()
+        };
+        n.success_by_reason.insert("stop".to_string(), 10 * i);
+        n.extra.insert(
+            "vllm:example_bytes{tier=\"cpu\"}".to_string(),
+            ExtraMetric::Counter {
+                total: 100.0 * i as f64,
+                per_sec: 50.0,
+            },
+        );
+        n.extra.insert(
+            "vllm:example_seconds".to_string(),
+            ExtraMetric::Histogram {
+                count: if i.is_multiple_of(2) { 4 } else { 0 },
+                mean: if i.is_multiple_of(2) { 2.0 } else { 0.0 },
+                p50: if i.is_multiple_of(2) { 2.0 } else { 0.0 },
+                p90: 0.0,
+                p99: 0.0,
+            },
+        );
+        n
+    }
+
+    fn summary() -> Value {
+        let mut samples: Vec<TimeSample> =
+            (0..20).map(|i| sample(2.0 * i as f64, Some(node(i)))).collect();
+        samples.push(sample(40.0, None));
+        summarize(&samples)
+    }
+
+    #[test]
+    fn reports_run_shape_and_node_presence() {
+        let s = summary();
+        assert_eq!(s["sample_count"], 21);
+        assert_eq!(s["duration_secs"], 40.0);
+        assert_eq!(s["interval_secs"], 2.0);
+        let n = &s["nodes"][NODE];
+        assert_eq!(n["model_name"], "example-model");
+        assert_eq!(n["samples"], 20);
+        assert_eq!(n["missing_samples"], 1);
+        assert_eq!(n["vllm_unhealthy_samples"], 0);
+    }
+
+    #[test]
+    fn separates_windowed_metrics_totals_and_zero_series() {
+        let n = &summary()["nodes"][NODE];
+        assert_eq!(n["metrics"]["running"]["mean"], 8.0);
+        assert_eq!(n["metrics"]["generation_tps"]["max"], 9000.0);
+        assert_eq!(n["metrics"]["generation_tps"]["max_at_secs"], 30.0);
+        assert_eq!(n["totals"]["generation_tokens_total"]["last"], 10_500.0);
+        assert_eq!(n["totals"]["generation_tokens_total"]["increase"], 9_500.0);
+        assert_eq!(n["breakdowns"]["success_by_reason"]["stop"], 190);
+        let zero: Vec<&str> = n["always_zero"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(zero.contains(&"waiting") && zero.contains(&"prompt_tokens_total"));
+        assert!(!zero.iter().any(|f| f.starts_with("nixl_") || f.starts_with("dynamo_")));
+        assert_eq!(
+            n["absent_features"],
+            json!(["dynamo", "nixl", "kv_fetch", "kv_block_metrics"])
+        );
+        assert!(n["metrics"].get("waiting").is_none());
+    }
+
+    #[test]
+    fn latency_statistics_skip_windows_without_observations() {
+        let n = &summary()["nodes"][NODE];
+        let ttft = &n["metrics"]["ttft_p50_ms"];
+        // 20 samples, minus the first one and the idle window.
+        assert_eq!(ttft["n"], 18);
+        assert_eq!(ttft["min"], 100.0);
+        // The idle histogram windows of the passthrough series are skipped too.
+        assert_eq!(n["extra"]["vllm:example_seconds"]["mean"]["n"], 9);
+        assert_eq!(n["extra"]["vllm:example_seconds"]["mean"]["mean"], 2.0);
+    }
+
+    #[test]
+    fn reports_passthrough_counters_and_outliers() {
+        let n = &summary()["nodes"][NODE];
+        let bytes = &n["extra"]["vllm:example_bytes{tier=\"cpu\"}"];
+        assert_eq!(bytes["per_sec"]["mean"], 50.0);
+        assert_eq!(bytes["total"]["increase"], 1900.0);
+        let outliers: Vec<&str> = n["outliers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["metric"].as_str().unwrap())
+            .collect();
+        assert!(outliers.contains(&"ttft_p50_ms") && outliers.contains(&"generation_tps"));
+        assert_eq!(n["outliers"][0]["at_secs"], 30.0);
+    }
+
+    fn alerts_of(samples: &[TimeSample]) -> Value {
+        summarize(samples)["nodes"][NODE]["alerts"].clone()
+    }
+
+    fn corrupted(total: f64) -> ExtraMetric {
+        ExtraMetric::Counter {
+            total,
+            per_sec: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_clean_run_has_no_alerts() {
+        // Preemptions from before the collection are not this run's problem.
+        let samples: Vec<TimeSample> = (0..12)
+            .map(|i| {
+                let mut n = node(i);
+                n.preemptions_total = 7;
+                // The node appears two ticks into the collection.
+                sample(2.0 * i as f64, (i >= 2).then_some(n))
+            })
+            .collect();
+        assert_eq!(alerts_of(&samples), json!([]));
+    }
+
+    #[test]
+    fn alerts_report_bad_event_counters_with_their_onset() {
+        let samples: Vec<TimeSample> = (0..12)
+            .map(|i| {
+                let mut n = node(i);
+                n.extra.insert(
+                    CORRUPTED_REQUESTS.to_string(),
+                    corrupted(if i >= 8 { 2.0 } else { 0.0 }),
+                );
+                n.admission_rejections_total = if i >= 5 { 10 * i } else { 0 };
+                n.http_error_rate = if i == 9 { 0.25 } else { 0.0 };
+                sample(2.0 * i as f64, Some(n))
+            })
+            .collect();
+        assert_eq!(
+            alerts_of(&samples),
+            json!([
+                {
+                    "alert": "corrupted_requests",
+                    "total": 2.0,
+                    "increase": 2.0,
+                    "first_increase_at_secs": 16.0,
+                },
+                {
+                    "alert": "admission_rejections",
+                    "total": 110.0,
+                    "increase": 110.0,
+                    "first_increase_at_secs": 10.0,
+                },
+                { "alert": "http_errors", "max_error_rate": 0.25, "first_at_secs": 18.0 },
+            ])
+        );
+    }
+
+    #[test]
+    fn alerts_report_earlier_corruption_and_node_dropout() {
+        let samples: Vec<TimeSample> = (0..12)
+            .map(|i| {
+                let mut n = node(i);
+                n.extra.insert(CORRUPTED_REQUESTS.to_string(), corrupted(3.0));
+                n.vllm_healthy = i != 4;
+                // The node drops out for the last two ticks.
+                sample(2.0 * i as f64, (i < 10).then_some(n))
+            })
+            .collect();
+        assert_eq!(
+            alerts_of(&samples),
+            json!([
+                {
+                    "alert": "corrupted_requests",
+                    "total": 3.0,
+                    "increase": 0.0,
+                    "first_increase_at_secs": null,
+                },
+                { "alert": "vllm_unhealthy", "samples": 1 },
+                { "alert": "node_missing", "samples": 2 },
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_collection_summarizes_to_no_nodes() {
+        let s = summarize(&[]);
+        assert_eq!(s["sample_count"], 0);
+        assert!(s["nodes"].as_object().unwrap().is_empty());
+    }
+}

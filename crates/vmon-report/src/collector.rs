@@ -69,6 +69,94 @@ pub const METRIC_NAMES: &[&str] = &[
     "gpu_vram_total_bytes",
     "gpu_nvlink_tx_kbps",
     "gpu_nvlink_rx_kbps",
+    // Remaining scalar fields of `NodeSample`, in name order.
+    "admission_rejections_per_sec",
+    "admission_rejections_total",
+    "avg_prefill_kv_computed",
+    "avg_request_preemptions",
+    "decode_mean_ms",
+    "decode_p90_ms",
+    "dynamo_component_requests_per_sec",
+    "dynamo_context_length",
+    "dynamo_detokenize_p50_ms",
+    "dynamo_detokenize_p99_ms",
+    "dynamo_disconnected_clients",
+    "dynamo_kv_block_size",
+    "dynamo_max_num_batched_tokens",
+    "dynamo_max_num_seqs",
+    "dynamo_model_load_secs",
+    "dynamo_tokenize_p50_ms",
+    "dynamo_tokenize_p99_ms",
+    "dynamo_total_kv_blocks",
+    "dynamo_uptime_secs",
+    "e2e_mean_ms",
+    "e2e_p90_ms",
+    "external_kv_transfer_tokens_per_sec",
+    "external_kv_transfer_tokens_total",
+    "generation_tokens_p50",
+    "generation_tokens_p99",
+    "generation_tokens_total",
+    "has_dynamo_config",
+    "has_kv_block_metrics",
+    "has_kv_fetch",
+    "has_nixl",
+    "has_waiting_by_reason",
+    "inference_mean_ms",
+    "inference_p90_ms",
+    "itl_mean_ms",
+    "itl_p90_ms",
+    "kv_block_idle_before_evict_p50_ms",
+    "kv_block_idle_before_evict_p99_ms",
+    "kv_block_lifetime_p50_ms",
+    "kv_block_lifetime_p99_ms",
+    "kv_block_reuse_gap_p50_ms",
+    "kv_block_reuse_gap_p99_ms",
+    "kv_fetch_completed_waiting",
+    "kv_fetch_in_progress",
+    "kv_fetch_waiting_to_start",
+    "nixl_avg_bytes_transferred",
+    "nixl_avg_descriptors",
+    "nixl_failed_notifications_total",
+    "nixl_failed_transfers_total",
+    "nixl_kv_expired_reqs_total",
+    "nixl_post_p50_ms",
+    "nixl_post_p99_ms",
+    "nixl_throughput_mb_per_sec",
+    "nixl_transfers_per_sec",
+    "nixl_xfer_p50_ms",
+    "nixl_xfer_p99_ms",
+    "preemptions_total",
+    "prefill_mean_ms",
+    "prefill_p90_ms",
+    "prompt_tokens_cached_total",
+    "prompt_tokens_p50",
+    "prompt_tokens_p99",
+    "prompt_tokens_total",
+    "queue_mean_ms",
+    "queue_p90_ms",
+    "request_success_total",
+    "spec_decode_accepted_tokens_total",
+    "spec_decode_draft_tokens_total",
+    "spec_decode_verified_tokens_total",
+    "tpot_mean_ms",
+    "tpot_p90_ms",
+    "ttft_mean_ms",
+    "ttft_p90_ms",
+    "vllm_healthy",
+    "waiting_capacity",
+    "waiting_deferred",
+    // Identity, labeled counter maps, and passthrough series (`extra` holds
+    // every `vllm:` family without a dedicated field).
+    "model_name",
+    "is_sleeping",
+    "success_by_reason",
+    "prompt_tokens_by_source",
+    "prompt_tokens_cached_by_source",
+    "admission_rejections_by_reason",
+    "http_requests_by_status",
+    "spec_decode_acceptance_per_pos",
+    "extra",
+    "extra_dropped",
     // Per-GPU series (one value per GPU per tick, inside NodeSample.gpus[]).
     "gpus.index",
     "gpus.uuid",
@@ -471,5 +559,21 @@ mod tests {
         }
         assert_eq!(c.samples.len(), 5);
         assert_eq!(c.dropped_samples, 0);
+    }
+
+    /// `--metrics` can only select names in `METRIC_NAMES`, so a report field
+    /// missing from the list could never be kept by a filter.
+    #[test]
+    fn metric_names_cover_every_scalar_report_field() {
+        let value = serde_json::to_value(NodeSample::default()).unwrap();
+        let missing: Vec<&String> = value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v.is_number() || v.is_boolean() || v.is_null())
+            .map(|(k, _)| k)
+            .filter(|k| !METRIC_NAMES.contains(&k.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "not in METRIC_NAMES: {missing:?}");
     }
 }

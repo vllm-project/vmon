@@ -96,6 +96,12 @@ pub(crate) enum Command {
         speed: f64,
     },
 
+    /// Print a compact JSON summary of a collected JSON report
+    Summary {
+        /// Path to a JSON report file from `vmon collect`
+        file: PathBuf,
+    },
+
     /// Run metrics agent (exposes host CPU/MEM + GPU metrics via HTTP)
     Agent {
         /// Listen address. Use a management-network IP for remote monitoring.
@@ -157,6 +163,13 @@ pub(crate) enum Command {
         /// Output file path (.html or .json)
         #[arg(short = 'o', long, default_value = "report.html")]
         output: PathBuf,
+
+        /// Also write a compact JSON summary of the collection: per-node
+        /// statistics of every series, counter increases, series that never
+        /// left zero, and outliers. Meant for readers that do not want to
+        /// walk every sample.
+        #[arg(long, value_name = "PATH")]
+        summary: Option<PathBuf>,
 
         /// GPU agent port (0 to disable)
         #[arg(long, default_value = "9400")]

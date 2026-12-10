@@ -27,6 +27,15 @@ pub struct VllmScrape {
     /// Whether the kv-fetch stage family is present in the scrape.
     pub has_kv_fetch: bool,
 
+    // === Gauges (Waiting Breakdown, `vllm:num_requests_waiting_by_reason`) ===
+    /// Requests waiting for scheduling capacity.
+    pub waiting_capacity: f64,
+    /// Requests deferred by transient constraints (LoRA budget, KV transfer,
+    /// blocked status).
+    pub waiting_deferred: f64,
+    /// Whether the waiting-by-reason family is present in the scrape.
+    pub has_waiting_by_reason: bool,
+
     // === Counters (Token Stats) ===
     pub prompt_tokens_total: u64,
     pub generation_tokens_total: u64,
@@ -34,11 +43,18 @@ pub struct VllmScrape {
     pub prompt_tokens_recomputed_total: u64,
     /// prompt tokens by source: local_compute, local_cache_hit, external_kv_transfer
     pub prompt_tokens_by_source: Vec<(String, u64)>,
+    /// Prefix-cache hit tokens by the tier that supplied them: device, host,
+    /// disk, p2p, external_unspecified
+    pub prompt_tokens_cached_by_source: Vec<(String, u64)>,
 
     // === Counters (Request Stats) ===
     pub request_success_total: u64,
     pub request_success_by_reason: Vec<(String, u64)>,
     pub num_preemptions_total: u64,
+    /// Admission attempts rejected by a queue limit (`vllm:admission_rejections`).
+    pub admission_rejections_total: u64,
+    /// Admission rejections by reason: max_num_queued_reqs, max_num_queued_tokens
+    pub admission_rejections_by_reason: Vec<(String, u64)>,
 
     // === Counters (Cache Stats) ===
     pub prefix_cache_hits_total: u64,
@@ -63,6 +79,8 @@ pub struct VllmScrape {
     pub request_params_max_tokens: HistogramSnapshot,
     pub request_params_n: HistogramSnapshot,
     pub request_prefill_kv_computed_tokens: HistogramSnapshot,
+    /// Preemptions per finished request (`vllm:request_num_preemptions`).
+    pub request_num_preemptions: HistogramSnapshot,
 
     // === Runtime Histograms ===
     pub iteration_tokens: HistogramSnapshot,
@@ -71,8 +89,16 @@ pub struct VllmScrape {
     pub spec_decode_num_drafts_total: u64,
     pub spec_decode_num_draft_tokens_total: u64,
     pub spec_decode_num_accepted_tokens_total: u64,
+    /// Draft tokens the target model ran a forward pass on. Smaller than the
+    /// draft token count when verification skips or drops draft tokens.
+    pub spec_decode_num_verified_tokens_total: u64,
+    /// Whether the verified-token counter is present in the scrape (older
+    /// vLLM versions only export draft and accepted counts).
+    pub has_spec_decode_verified: bool,
     /// Per-position accepted tokens: position → cumulative count.
     pub spec_decode_accepted_per_pos: Vec<(u32, u64)>,
+    /// Per-position verified draft tokens: position → cumulative count.
+    pub spec_decode_verified_per_pos: Vec<(u32, u64)>,
 
     // === Performance / MFU Counters (per GPU) ===
     pub estimated_flops_per_gpu_total: u64,
@@ -96,6 +122,10 @@ pub struct VllmScrape {
     pub nixl_post_time: HistogramSnapshot,
     pub nixl_bytes_transferred: HistogramSnapshot,
     pub nixl_num_descriptors: HistogramSnapshot,
+
+    // === Passthrough ===
+    /// `vllm:` families without a dedicated field above, reduced by type.
+    pub extra: crate::extra::RawExtras,
 
     // === HTTP Instrumentator ===
     pub http_requests_by_status: HashMap<String, u64>,
@@ -147,14 +177,20 @@ impl Default for VllmScrape {
             kv_fetch_in_progress: 0.0,
             kv_fetch_completed_waiting: 0.0,
             has_kv_fetch: false,
+            waiting_capacity: 0.0,
+            waiting_deferred: 0.0,
+            has_waiting_by_reason: false,
             prompt_tokens_total: 0,
             generation_tokens_total: 0,
             prompt_tokens_cached_total: 0,
             prompt_tokens_recomputed_total: 0,
             prompt_tokens_by_source: Vec::new(),
+            prompt_tokens_cached_by_source: Vec::new(),
             request_success_total: 0,
             request_success_by_reason: Vec::new(),
             num_preemptions_total: 0,
+            admission_rejections_total: 0,
+            admission_rejections_by_reason: Vec::new(),
             prefix_cache_hits_total: 0,
             prefix_cache_queries_total: 0,
             external_prefix_cache_hits_total: 0,
@@ -173,11 +209,15 @@ impl Default for VllmScrape {
             request_params_max_tokens: HistogramSnapshot::default(),
             request_params_n: HistogramSnapshot::default(),
             request_prefill_kv_computed_tokens: HistogramSnapshot::default(),
+            request_num_preemptions: HistogramSnapshot::default(),
             iteration_tokens: HistogramSnapshot::default(),
             spec_decode_num_drafts_total: 0,
             spec_decode_num_draft_tokens_total: 0,
             spec_decode_num_accepted_tokens_total: 0,
+            spec_decode_num_verified_tokens_total: 0,
+            has_spec_decode_verified: false,
             spec_decode_accepted_per_pos: Vec::new(),
+            spec_decode_verified_per_pos: Vec::new(),
             estimated_flops_per_gpu_total: 0,
             estimated_read_bytes_per_gpu_total: 0,
             estimated_write_bytes_per_gpu_total: 0,
@@ -193,6 +233,7 @@ impl Default for VllmScrape {
             nixl_post_time: HistogramSnapshot::default(),
             nixl_bytes_transferred: HistogramSnapshot::default(),
             nixl_num_descriptors: HistogramSnapshot::default(),
+            extra: crate::extra::RawExtras::default(),
             http_requests_by_status: HashMap::new(),
             http_requests_all: 0,
             dynamo_context_length: 0,
@@ -258,6 +299,20 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
                     }
                 }
             }
+            // Waiting-queue breakdown. The reasons sum to
+            // `vllm:num_requests_waiting`. Guard on non-empty samples so
+            // per-engine extraction doesn't flag engines the family never
+            // mentions.
+            "vllm:num_requests_waiting_by_reason" if !family.samples.is_empty() => {
+                scrape.has_waiting_by_reason = true;
+                for (reason, v) in gauge_by_label(&family.samples, "reason") {
+                    match reason.as_str() {
+                        "capacity" => scrape.waiting_capacity = v,
+                        "deferred" => scrape.waiting_deferred = v,
+                        _ => {}
+                    }
+                }
+            }
 
             // === Token Counters ===
             "vllm:prompt_tokens" => {
@@ -275,6 +330,9 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
             "vllm:prompt_tokens_by_source" => {
                 scrape.prompt_tokens_by_source = counter_by_label(&family.samples, "source");
             }
+            "vllm:prompt_tokens_cached_by_source" => {
+                scrape.prompt_tokens_cached_by_source = counter_by_label(&family.samples, "source");
+            }
 
             // === Request Counters ===
             "vllm:request_success" => {
@@ -284,6 +342,10 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
             }
             "vllm:num_preemptions" => {
                 scrape.num_preemptions_total = counter_value(&family.samples);
+            }
+            "vllm:admission_rejections" => {
+                scrape.admission_rejections_total = counter_value(&family.samples);
+                scrape.admission_rejections_by_reason = counter_by_label(&family.samples, "reason");
             }
 
             // === Cache Counters ===
@@ -345,6 +407,9 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
             "vllm:request_prefill_kv_computed_tokens" => {
                 scrape.request_prefill_kv_computed_tokens = extract_histogram(&family.samples);
             }
+            "vllm:request_num_preemptions" => {
+                scrape.request_num_preemptions = extract_histogram(&family.samples);
+            }
 
             // === Speculative Decoding Counters ===
             "vllm:spec_decode_num_drafts" => {
@@ -356,8 +421,15 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
             "vllm:spec_decode_num_accepted_tokens" => {
                 scrape.spec_decode_num_accepted_tokens_total = counter_value(&family.samples);
             }
+            "vllm:spec_decode_num_verified_tokens" if !family.samples.is_empty() => {
+                scrape.has_spec_decode_verified = true;
+                scrape.spec_decode_num_verified_tokens_total = counter_value(&family.samples);
+            }
             "vllm:spec_decode_num_accepted_tokens_per_pos" => {
                 scrape.spec_decode_accepted_per_pos = counter_by_pos(&family.samples, "position");
+            }
+            "vllm:spec_decode_num_verified_tokens_per_pos" => {
+                scrape.spec_decode_verified_per_pos = counter_by_pos(&family.samples, "position");
             }
             // === Performance / MFU Counters ===
             "vllm:estimated_flops_per_gpu" => {
@@ -558,6 +630,10 @@ pub fn extract_vllm_metrics(families: &[MetricFamily], now: Instant) -> VllmScra
                 scrape.kv_cache_usage_perc = gauge_sum(&family.samples);
             }
 
+            // Every other vLLM family passes through generically, so the
+            // report covers families that have no dedicated field yet.
+            name if name.starts_with("vllm:") => scrape.extra.collect_family(family),
+
             _ => {}
         }
     }
@@ -696,7 +772,7 @@ fn counter_by_pos(samples: &[Sample], label_key: &str) -> Vec<(u32, u64)> {
 
 /// Extract a HistogramSnapshot from histogram samples, merging across engine labels.
 /// Buckets with the same `le` bound are summed; _sum and _count are summed.
-fn extract_histogram(samples: &[Sample]) -> HistogramSnapshot {
+pub(crate) fn extract_histogram(samples: &[Sample]) -> HistogramSnapshot {
     let mut bucket_map: HashMap<u64, u64> = HashMap::new(); // le_bits -> count
     let mut sum = 0.0;
     let mut count = 0u64;
@@ -799,6 +875,8 @@ pub fn extract_engine_metrics(families: &[MetricFamily], engine: &str, now: Inst
         .collect();
     let mut scrape = extract_vllm_metrics(&filtered, now);
     scrape.engine_label = Some(engine.to_string());
+    // Passthrough series are reported once per endpoint, not per engine.
+    scrape.extra = crate::extra::RawExtras::default();
     scrape
 }
 
@@ -1446,5 +1524,79 @@ dynamo_component_inflight_requests{dynamo_component="backend",dynamo_endpoint="c
         let families = parse_prometheus_text(SAMPLE_METRICS).unwrap();
         let scrape = extract_vllm_metrics(&families, Instant::now());
         assert_eq!(scrape.dynamo_component_inflight, None);
+    }
+
+    #[test]
+    fn extracts_scheduler_and_cache_breakdown_families() {
+        let input = r#"# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="0",model_name="example-model",reason="capacity"} 4.0
+vllm:num_requests_waiting_by_reason{engine="1",model_name="example-model",reason="capacity"} 2.0
+vllm:num_requests_waiting_by_reason{engine="0",model_name="example-model",reason="deferred"} 1.0
+vllm:num_requests_waiting_by_reason{engine="1",model_name="example-model",reason="deferred"} 0.0
+# TYPE vllm:prompt_tokens_cached_by_source_total counter
+vllm:prompt_tokens_cached_by_source_total{engine="0",model_name="example-model",source="device"} 900.0
+vllm:prompt_tokens_cached_by_source_total{engine="1",model_name="example-model",source="device"} 100.0
+vllm:prompt_tokens_cached_by_source_total{engine="0",model_name="example-model",source="host"} 250.0
+vllm:prompt_tokens_cached_by_source_created{engine="0",model_name="example-model",source="host"} 1.7e+09
+# TYPE vllm:admission_rejections_total counter
+vllm:admission_rejections_total{model_name="example-model",reason="max_num_queued_reqs"} 7.0
+vllm:admission_rejections_total{model_name="example-model",reason="max_num_queued_tokens"} 3.0
+# TYPE vllm:request_num_preemptions histogram
+vllm:request_num_preemptions_bucket{engine="0",model_name="example-model",le="0.0"} 8.0
+vllm:request_num_preemptions_bucket{engine="0",model_name="example-model",le="1.0"} 9.0
+vllm:request_num_preemptions_bucket{engine="0",model_name="example-model",le="+Inf"} 10.0
+vllm:request_num_preemptions_count{engine="0",model_name="example-model"} 10.0
+vllm:request_num_preemptions_sum{engine="0",model_name="example-model"} 4.0
+"#;
+        let families = parse_prometheus_text(input).unwrap();
+        let scrape = extract_vllm_metrics(&families, Instant::now());
+
+        assert!(scrape.has_waiting_by_reason);
+        assert_eq!(scrape.waiting_capacity, 6.0);
+        assert_eq!(scrape.waiting_deferred, 1.0);
+        assert_eq!(
+            scrape.prompt_tokens_cached_by_source,
+            vec![("device".to_string(), 1000), ("host".to_string(), 250)]
+        );
+        assert_eq!(scrape.admission_rejections_total, 10);
+        assert_eq!(
+            scrape.admission_rejections_by_reason,
+            vec![
+                ("max_num_queued_reqs".to_string(), 7),
+                ("max_num_queued_tokens".to_string(), 3)
+            ]
+        );
+        assert_eq!(scrape.request_num_preemptions.count, 10);
+        assert!((scrape.request_num_preemptions.mean() - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extracts_spec_decode_verified_tokens() {
+        let input = r#"# TYPE vllm:spec_decode_num_verified_tokens_total counter
+vllm:spec_decode_num_verified_tokens_total{engine="0",model_name="example-model"} 2200.0
+# TYPE vllm:spec_decode_num_verified_tokens_per_pos_total counter
+vllm:spec_decode_num_verified_tokens_per_pos_total{engine="0",model_name="example-model",position="0"} 500.0
+vllm:spec_decode_num_verified_tokens_per_pos_total{engine="0",model_name="example-model",position="1"} 450.0
+"#;
+        let families = parse_prometheus_text(input).unwrap();
+        let scrape = extract_vllm_metrics(&families, Instant::now());
+
+        assert!(scrape.has_spec_decode_verified);
+        assert_eq!(scrape.spec_decode_num_verified_tokens_total, 2200);
+        assert_eq!(
+            scrape.spec_decode_verified_per_pos,
+            vec![(0, 500), (1, 450)]
+        );
+    }
+
+    #[test]
+    fn older_vllm_reports_no_verified_tokens_or_waiting_breakdown() {
+        let families = parse_prometheus_text(SAMPLE_METRICS).unwrap();
+        let scrape = extract_vllm_metrics(&families, Instant::now());
+
+        assert!(!scrape.has_spec_decode_verified);
+        assert!(!scrape.has_waiting_by_reason);
+        assert!(scrape.prompt_tokens_cached_by_source.is_empty());
+        assert_eq!(scrape.admission_rejections_total, 0);
     }
 }

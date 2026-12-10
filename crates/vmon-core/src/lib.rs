@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod cluster;
 pub mod dynamo_discover;
+pub mod extra;
 pub mod gpu;
 pub mod histogram;
 pub mod http;

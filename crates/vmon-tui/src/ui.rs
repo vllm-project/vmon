@@ -3534,6 +3534,19 @@ fn draw_detail(f: &mut Frame, area: Rect, cluster: &ClusterState, ui: &UiState) 
 // ── Metrics detail with gauge bars + sparklines ──
 
 /// Build a cluster-level aggregate NodeMetrics by summing all healthy nodes.
+/// Sum labeled counters across nodes, ordered by label for a stable display.
+fn merge_counts<'a>(per_node: impl Iterator<Item = &'a Vec<(String, u64)>>) -> Vec<(String, u64)> {
+    let mut merged: HashMap<String, u64> = HashMap::new();
+    for counts in per_node {
+        for (label, count) in counts {
+            *merged.entry(label.clone()).or_default() += count;
+        }
+    }
+    let mut merged: Vec<_> = merged.into_iter().collect();
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+    merged
+}
+
 fn cluster_aggregate(cluster: &ClusterState) -> NodeMetrics {
     let healthy: Vec<&NodeMetrics> = cluster.nodes.iter().filter(|n| n.is_healthy).collect();
     let mut agg = NodeMetrics::offline("CLUSTER".to_string());
@@ -3555,6 +3568,15 @@ fn cluster_aggregate(cluster: &ClusterState) -> NodeMetrics {
     agg.requests_per_sec = healthy.iter().map(|n| n.requests_per_sec).sum();
     agg.preemptions_per_sec = healthy.iter().map(|n| n.preemptions_per_sec).sum();
     agg.preemptions_total = healthy.iter().map(|n| n.preemptions_total).sum();
+    agg.avg_request_preemptions =
+        healthy.iter().map(|n| n.avg_request_preemptions).sum::<f64>() / cnt;
+    agg.admission_rejections_per_sec = healthy.iter().map(|n| n.admission_rejections_per_sec).sum();
+    agg.admission_rejections_total = healthy.iter().map(|n| n.admission_rejections_total).sum();
+    agg.admission_rejections_by_reason =
+        merge_counts(healthy.iter().map(|n| &n.admission_rejections_by_reason));
+    agg.requests_waiting_capacity = healthy.iter().map(|n| n.requests_waiting_capacity).sum();
+    agg.requests_waiting_deferred = healthy.iter().map(|n| n.requests_waiting_deferred).sum();
+    agg.has_waiting_by_reason = healthy.iter().any(|n| n.has_waiting_by_reason);
     agg.http_qps = healthy.iter().map(|n| n.http_qps).sum();
     agg.kv_fetch_waiting_to_start = healthy.iter().map(|n| n.kv_fetch_waiting_to_start).sum();
     agg.kv_fetch_in_progress = healthy.iter().map(|n| n.kv_fetch_in_progress).sum();
@@ -3624,6 +3646,8 @@ fn cluster_aggregate(cluster: &ClusterState) -> NodeMetrics {
         healthy.iter().map(|n| n.spec_decode_draft_tokens_total).sum();
     agg.spec_decode_accepted_tokens_total =
         healthy.iter().map(|n| n.spec_decode_accepted_tokens_total).sum();
+    agg.spec_decode_verified_tokens_total =
+        healthy.iter().map(|n| n.spec_decode_verified_tokens_total).sum();
     agg.spec_decode_acceptance_rate =
         healthy.iter().map(|n| n.spec_decode_acceptance_rate).sum::<f64>() / cnt;
     agg.spec_decode_drafts_per_sec = healthy.iter().map(|n| n.spec_decode_drafts_per_sec).sum();
@@ -3643,15 +3667,9 @@ fn cluster_aggregate(cluster: &ClusterState) -> NodeMetrics {
     };
 
     // Prompt tokens by source (merge)
-    let mut sources: HashMap<String, u64> = HashMap::new();
-    for n in &healthy {
-        for (src, count) in &n.prompt_tokens_by_source {
-            *sources.entry(src.clone()).or_default() += count;
-        }
-    }
-    let mut sources_vec: Vec<_> = sources.into_iter().collect();
-    sources_vec.sort_by(|a, b| a.0.cmp(&b.0));
-    agg.prompt_tokens_by_source = sources_vec;
+    agg.prompt_tokens_by_source = merge_counts(healthy.iter().map(|n| &n.prompt_tokens_by_source));
+    agg.prompt_tokens_cached_by_source =
+        merge_counts(healthy.iter().map(|n| &n.prompt_tokens_cached_by_source));
 
     // HTTP status (merge)
     for n in &healthy {
@@ -3827,6 +3845,42 @@ fn draw_metrics_detail(
                 "Preemptions",
                 &format_count(n.preemptions_total as i64),
             ));
+            if n.preemptions_total > 0 {
+                col_request.push(stat_row(
+                    "  per-req",
+                    &format!("avg {:.2}", n.avg_request_preemptions),
+                ));
+            }
+            if n.has_waiting_by_reason {
+                col_request.push(stat_row(
+                    "Waiting",
+                    &format!(
+                        "capacity {:.0}  deferred {:.0}",
+                        n.requests_waiting_capacity, n.requests_waiting_deferred
+                    ),
+                ));
+            }
+            // Queue-limit rejections only appear once a limit has rejected
+            // something, so servers without limits keep a compact column.
+            if n.admission_rejections_total > 0 {
+                col_request.push(stat_row_color(
+                    "Rejected",
+                    &format!(
+                        "{}  {:.1}/s",
+                        format_count(n.admission_rejections_total as i64),
+                        n.admission_rejections_per_sec
+                    ),
+                    theme::WARNING,
+                ));
+                for (reason, count) in &n.admission_rejections_by_reason {
+                    if *count > 0 {
+                        col_request.push(stat_row(
+                            "",
+                            &format!("{reason}={}", format_count(*count as i64)),
+                        ));
+                    }
+                }
+            }
             let col_tokens = vec![
                 section_header("Token Stats"),
                 stat_row("Prompt Total", &format_count(n.prompt_tokens_total as i64)),
@@ -3880,6 +3934,15 @@ fn draw_metrics_detail(
                     &format!("{src}={}", format_count(*cnt as i64)),
                 ));
             }
+            // Cache tiers that supplied the hits; unused tiers stay hidden.
+            let hit_tiers = n.prompt_tokens_cached_by_source.iter().filter(|(_, cnt)| *cnt > 0);
+            for (i, (src, cnt)) in hit_tiers.enumerate() {
+                let label = if i == 0 { "Hit Tiers" } else { "" };
+                col_cache.push(stat_row(
+                    label,
+                    &format!("{src}={}", format_count(*cnt as i64)),
+                ));
+            }
             let col_http = vec![
                 section_header("HTTP Stats"),
                 stat_row("QPS", &format!("{:.1}", n.http_qps)),
@@ -3909,6 +3972,15 @@ fn draw_metrics_detail(
                         &format_count(n.spec_decode_accepted_tokens_total as i64),
                     ),
                 ];
+                if n.spec_decode_verified_tokens_total > 0 {
+                    lines.insert(
+                        4,
+                        stat_row(
+                            "Verified",
+                            &format_count(n.spec_decode_verified_tokens_total as i64),
+                        ),
+                    );
+                }
                 if !n.spec_decode_acceptance_per_pos.is_empty() {
                     let pos_str: String = n
                         .spec_decode_acceptance_per_pos
