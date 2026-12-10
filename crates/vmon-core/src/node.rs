@@ -65,6 +65,19 @@ pub struct NodeMetrics {
     /// Passthrough series dropped by the per-scrape bound.
     pub extra_dropped: usize,
 
+    // === Time-averaged concurrency ===
+    // Request-seconds finished in the last interval divided by its length.
+    // Unlike the instantaneous gauges above, these do not depend on what the
+    // server happened to be doing at the moment of the scrape, so short
+    // requests between scrapes are counted. A request's whole duration is
+    // attributed to the interval it finished in.
+    /// Mean requests in the system (queued or running).
+    pub avg_requests_in_flight: f64,
+    /// Mean requests being processed by the engine.
+    pub avg_requests_running: f64,
+    /// Mean requests waiting in the queue.
+    pub avg_requests_waiting: f64,
+
     // === Waiting Breakdown (`vllm:num_requests_waiting_by_reason`) ===
     /// Requests waiting for scheduling capacity.
     pub requests_waiting_capacity: f64,
@@ -263,6 +276,9 @@ impl NodeMetrics {
             has_kv_fetch: false,
             extra: BTreeMap::new(),
             extra_dropped: 0,
+            avg_requests_in_flight: 0.0,
+            avg_requests_running: 0.0,
+            avg_requests_waiting: 0.0,
             requests_waiting_capacity: 0.0,
             requests_waiting_deferred: 0.0,
             has_waiting_by_reason: false,
@@ -375,6 +391,9 @@ impl NodeMetrics {
         m.has_waiting_by_reason = s.has_waiting_by_reason;
         m.extra = s.extra.clone();
         m.extra_dropped = s.extra_dropped;
+        m.avg_requests_in_flight = s.avg_requests_in_flight;
+        m.avg_requests_running = s.avg_requests_running;
+        m.avg_requests_waiting = s.avg_requests_waiting;
         m.model_name = s.model_name.clone();
         m.is_sleeping = s.is_sleeping;
         m.prompt_tokens_total = s.prompt_tokens_total;
@@ -676,6 +695,9 @@ impl NodeMetrics {
         m.requests_waiting_deferred = ranks.iter().map(|r| r.requests_waiting_deferred).sum();
         m.has_waiting_by_reason = ranks.iter().any(|r| r.has_waiting_by_reason);
         m.extra = crate::extra::merge(ranks.iter().map(|r| &r.extra));
+        m.avg_requests_in_flight = ranks.iter().map(|r| r.avg_requests_in_flight).sum();
+        m.avg_requests_running = ranks.iter().map(|r| r.avg_requests_running).sum();
+        m.avg_requests_waiting = ranks.iter().map(|r| r.avg_requests_waiting).sum();
         m.extra_dropped = ranks.iter().map(|r| r.extra_dropped).sum();
         m.admission_rejections_per_sec = ranks.iter().map(|r| r.admission_rejections_per_sec).sum();
         m.admission_rejections_total = ranks.iter().map(|r| r.admission_rejections_total).sum();
@@ -1218,6 +1240,9 @@ impl RateState {
                 )
             }),
         );
+        let avg_requests_in_flight = self.busy_seconds_rate(scrape, |s| &s.e2e_latency);
+        let avg_requests_running = self.busy_seconds_rate(scrape, |s| &s.inference_time);
+        let avg_requests_waiting = self.busy_seconds_rate(scrape, |s| &s.queue_time);
         let admission_rejections_per_sec = self
             .admission_reject_rate
             .update(scrape.admission_rejections_total, now)
@@ -1459,6 +1484,9 @@ impl RateState {
             has_kv_fetch: scrape.has_kv_fetch,
             extra,
             extra_dropped: scrape.extra.dropped,
+            avg_requests_in_flight,
+            avg_requests_running,
+            avg_requests_waiting,
             requests_waiting_capacity: scrape.waiting_capacity,
             requests_waiting_deferred: scrape.waiting_deferred,
             has_waiting_by_reason: scrape.has_waiting_by_reason,
@@ -1567,6 +1595,31 @@ impl RateState {
         prev.admission_rejections_by_reason.clear();
         self.prev_scrape = Some(prev);
         metrics
+    }
+
+    /// Time-averaged concurrency over the last interval: the seconds of the
+    /// requests that finished in it (the growth of a duration histogram's
+    /// sum) divided by the interval's length. Zero without a previous scrape.
+    fn busy_seconds_rate(
+        &self,
+        scrape: &VllmScrape,
+        get: impl Fn(&VllmScrape) -> &HistogramSnapshot,
+    ) -> f64 {
+        let Some(prev) = &self.prev_scrape else {
+            return 0.0;
+        };
+        let elapsed = scrape.scraped_at.duration_since(prev.scraped_at).as_secs_f64();
+        if elapsed < 0.01 {
+            return 0.0;
+        }
+        let (current, before) = (get(scrape), get(prev));
+        // A smaller count means the server restarted; its sum is all new.
+        let seconds = if current.count >= before.count {
+            current.sum - before.sum
+        } else {
+            current.sum
+        };
+        seconds.max(0.0) / elapsed
     }
 
     fn delta_pct_ms(
@@ -2332,5 +2385,47 @@ mod tests {
         assert!((m.admission_rejections_per_sec - 3.0).abs() < 1e-9);
         assert_eq!(m.admission_rejections_total, 16);
         assert!((m.avg_request_preemptions - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn concurrency_is_averaged_over_the_interval_from_request_seconds() {
+        let hist = |count: u64, sum: f64| crate::histogram::HistogramSnapshot {
+            buckets: vec![(f64::INFINITY, count)],
+            sum,
+            count,
+        };
+        // The gauges read zero at both scrapes: every request started and
+        // finished in between.
+        let first = VllmScrape {
+            e2e_latency: hist(100, 200.0),
+            inference_time: hist(100, 120.0),
+            queue_time: hist(100, 80.0),
+            ..VllmScrape::default()
+        };
+        let second = VllmScrape {
+            scraped_at: first.scraped_at + std::time::Duration::from_secs(2),
+            e2e_latency: hist(110, 260.0),
+            inference_time: hist(110, 150.0),
+            queue_time: hist(110, 110.0),
+            ..VllmScrape::default()
+        };
+        let mut state = RateState::new();
+        let initial = state.compute("192.0.2.1:8000", &first, None);
+        assert_eq!(initial.avg_requests_in_flight, 0.0);
+
+        let m = state.compute("192.0.2.1:8000", &second, None);
+        assert_eq!(m.requests_running, 0.0);
+        assert!((m.avg_requests_in_flight - 30.0).abs() < 1e-9);
+        assert!((m.avg_requests_running - 15.0).abs() < 1e-9);
+        assert!((m.avg_requests_waiting - 15.0).abs() < 1e-9);
+
+        // After a restart the counters start over; what they show is new.
+        let restarted = VllmScrape {
+            scraped_at: second.scraped_at + std::time::Duration::from_secs(2),
+            e2e_latency: hist(3, 8.0),
+            ..VllmScrape::default()
+        };
+        let m = state.compute("192.0.2.1:8000", &restarted, None);
+        assert!((m.avg_requests_in_flight - 4.0).abs() < 1e-9);
     }
 }

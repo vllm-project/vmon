@@ -27,6 +27,7 @@ struct JsonReport {
 
 #[derive(Serialize)]
 struct Meta {
+    schema_version: u32,
     duration_secs: f64,
     sample_count: usize,
     nodes: Vec<String>,
@@ -128,6 +129,7 @@ pub fn render(collector: &TimeSeriesCollector, metrics: Option<&[String]>) -> St
 
     let report = JsonReport {
         meta: Meta {
+            schema_version: vmon_core::sample::REPORT_SCHEMA_VERSION,
             duration_secs: duration,
             sample_count: collector.samples.len(),
             nodes: collector.node_addrs.clone(),

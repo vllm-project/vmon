@@ -69,6 +69,10 @@ pub const METRIC_NAMES: &[&str] = &[
     "gpu_vram_total_bytes",
     "gpu_nvlink_tx_kbps",
     "gpu_nvlink_rx_kbps",
+    // Time-averaged concurrency (request-seconds per second of wall time).
+    "avg_requests_in_flight",
+    "avg_requests_running",
+    "avg_requests_waiting",
     // Remaining scalar fields of `NodeSample`, in name order.
     "admission_rejections_per_sec",
     "admission_rejections_total",

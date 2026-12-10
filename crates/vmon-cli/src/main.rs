@@ -36,6 +36,17 @@ fn render_summary(samples: &[vmon_core::sample::TimeSample]) -> String {
     serde_json::to_string_pretty(&summary).unwrap_or_default()
 }
 
+/// Print why a report could not be loaded, with the underlying cause, and exit.
+fn report_load_failure(path: &std::path::Path, error: &vmon_core::replay::ReplayError) -> ! {
+    use std::error::Error;
+    eprint!("Failed to load {}: {error}", path.display());
+    if let Some(cause) = error.source() {
+        eprint!(": {cause}");
+    }
+    eprintln!();
+    std::process::exit(1);
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2121,11 +2132,9 @@ async fn main() {
                 eprintln!("Failed to read {}: {e}", file.display());
                 std::process::exit(1);
             });
-            let report: vmon_core::replay::ReplayFile = serde_json::from_str(&content)
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to parse JSON: {e}");
-                    std::process::exit(1);
-                });
+            let report = vmon_core::replay::ReplayFile::from_json(&content).unwrap_or_else(|e| {
+                report_load_failure(&file, &e);
+            });
             println!("{}", render_summary(&report.samples));
         }
         Command::Replay { file, speed } => {
@@ -2134,10 +2143,9 @@ async fn main() {
                 eprintln!("Failed to read {}: {e}", file.display());
                 std::process::exit(1);
             });
-            let replay_file: vmon_core::replay::ReplayFile = serde_json::from_str(&content)
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to parse JSON: {e}");
-                    std::process::exit(1);
+            let replay_file =
+                vmon_core::replay::ReplayFile::from_json(&content).unwrap_or_else(|e| {
+                    report_load_failure(&file, &e);
                 });
 
             if replay_file.samples.is_empty() {

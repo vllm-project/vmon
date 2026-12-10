@@ -55,6 +55,7 @@ wait
 |---|---|
 | `samples`, `missing_samples`, `vllm_unhealthy_samples` | How many ticks the node appeared in, was absent from, or appeared in with vLLM not answering. The first tick or two are normally missing. Ticks without vLLM count toward the GPU and InfiniBand statistics only. |
 | `alerts` | Conditions that mean something went wrong, each from a counter of bad events or from the node going away. Empty on a clean run. See below. |
+| `statistics_cover`, `phases` | Whether the statistics cover the `steady` phase or `all` samples, and the phase's bounds. See below. |
 | `metrics` | For each windowed or instantaneous series: `n`, `mean`, `min`, `p50`, `p95`, `max`, `max_at_secs`, `last`. |
 | `totals` | Cumulative counters (`*_total`): `last`, `increase` over the collection, and `resets`. A counter that went down means the server restarted: `resets` counts those, and `increase` adds up the growth before and after, so it can exceed `last`. |
 | `breakdowns` | Latest value of labeled counters: finish reasons, prompt-token sources, cache tiers, HTTP status classes. |
@@ -89,10 +90,34 @@ degenerate, set that variable in the engine's environment and require
 that run describe a broken server; stop and debug the NaN instead, using
 `first_increase_at_secs` to find the first bad request.
 
+### Steady phase
+
+A collection normally starts before the load ramps up and ends after it
+drains. Averaging over those edges understates the load, so when a steady
+phase is found, `metrics`, `extra` statistics and `outliers` cover only it.
+`phases` reports how it was found:
+
+- `load_signal`: the series used: `generation_tps`, else `prompt_tps`, else
+  `running`. Token rates follow the load in time. The `avg_requests_*`
+  fields do not, see below, so they are not used to find the phase.
+- `plateau`: the median of that series while it was non-zero. The phase runs
+  from the first to the last sample at or above 90% of it.
+- `load_variation`: standard deviation of the load inside the phase over its
+  mean. Near 0 means one flat level. A large value means the phase spans
+  different load levels (a sweep, or bursts); then split the run yourself
+  from `metrics.json` instead of citing one mean.
+
+With fewer than 5 steady samples `statistics_cover` is `all` and `phases` is
+null. `totals`, `alerts` and `always_zero` always describe the whole
+collection.
+
 A node's first sample has no earlier scrape to difference against, so it
 counts toward `totals` but not toward the statistics; in `metrics.json` that
 sample's rates are zero and its histograms cover everything since server
 start.
+
+`metrics.json` carries `meta.schema_version`. vmon refuses a report whose
+version is newer than it understands; a report without one is version 1.
 
 Go to `metrics.json` only for the time course around something the summary
 points at: `samples[i].elapsed_secs` and `samples[i].nodes["<host:port>"]`.
@@ -102,6 +127,14 @@ points at: `samples[i].elapsed_secs` and `samples[i].nodes["<host:port>"]`.
 - **Rates and percentiles are per scrape interval**, not since server start.
   `generation_tps`, `requests_per_sec`, `ttft_p50_ms` and the rest describe
   the last `-i` seconds.
+- **`running` and `waiting` are what the server reported at the instant of
+  the scrape.** When requests are shorter than the scrape interval they are
+  often 0 or 1 even under heavy traffic. Use `avg_requests_running`,
+  `avg_requests_waiting` and `avg_requests_in_flight` for load: they are the
+  request-seconds finished in the interval divided by its length, so they
+  count requests that came and went between scrapes. A request's whole
+  duration lands in the interval it finished in, so with requests much longer
+  than the interval read these over several intervals, not one.
 - **A latency of exactly 0 means no request finished in that interval**, not
   a fast request. The summary leaves those intervals out of latency
   statistics (`n` shows how many remain); do the same when reading samples.

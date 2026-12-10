@@ -10,7 +10,18 @@
 
 use serde::Deserialize;
 
-use crate::sample::TimeSample;
+use crate::sample::{REPORT_SCHEMA_VERSION, TimeSample};
+
+/// Why a report file could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayError {
+    #[error("not a vmon JSON report")]
+    Parse(#[from] serde_json::Error),
+    #[error(
+        "report uses schema version {found}, newer than the version {supported} this vmon reads"
+    )]
+    UnsupportedSchema { found: u32, supported: u32 },
+}
 
 /// Deserialized replay file structure matching the JSON report format.
 #[derive(Debug, Deserialize)]
@@ -19,8 +30,30 @@ pub struct ReplayFile {
     pub samples: Vec<TimeSample>,
 }
 
+impl ReplayFile {
+    /// Parse a JSON report, refusing one written in a newer format than this
+    /// build understands rather than misreading it.
+    pub fn from_json(content: &str) -> Result<Self, ReplayError> {
+        let file: Self = serde_json::from_str(content)?;
+        if file.meta.schema_version > REPORT_SCHEMA_VERSION {
+            return Err(ReplayError::UnsupportedSchema {
+                found: file.meta.schema_version,
+                supported: REPORT_SCHEMA_VERSION,
+            });
+        }
+        Ok(file)
+    }
+}
+
+fn first_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ReplayMeta {
+    /// Format version; reports from before versioning read as version 1.
+    #[serde(default = "first_schema_version")]
+    pub schema_version: u32,
     pub duration_secs: f64,
     pub sample_count: usize,
     pub nodes: Vec<String>,
@@ -108,5 +141,32 @@ mod tests {
         assert_eq!(node.ibs[0].device, "mlx5_0");
         assert!((node.ibs[0].tx_gbps - 60.0).abs() < 1e-6);
         assert_eq!(node.ibs[0].link_gbps, Some(400.0));
+    }
+
+    fn report_with_meta(meta: &str) -> String {
+        format!(r#"{{ "meta": {meta}, "samples": [] }}"#)
+    }
+
+    #[test]
+    fn unversioned_reports_read_as_version_one() {
+        let json = report_with_meta(r#"{ "duration_secs": 1.0, "sample_count": 0, "nodes": [] }"#);
+        assert_eq!(ReplayFile::from_json(&json).unwrap().meta.schema_version, 1);
+    }
+
+    #[test]
+    fn reports_from_a_newer_format_are_refused() {
+        let json = report_with_meta(&format!(
+            r#"{{ "schema_version": {}, "duration_secs": 1.0, "sample_count": 0, "nodes": [] }}"#,
+            REPORT_SCHEMA_VERSION + 1
+        ));
+        assert!(matches!(
+            ReplayFile::from_json(&json),
+            Err(ReplayError::UnsupportedSchema { found, supported })
+                if found == REPORT_SCHEMA_VERSION + 1 && supported == REPORT_SCHEMA_VERSION
+        ));
+        assert!(matches!(
+            ReplayFile::from_json("not json"),
+            Err(ReplayError::Parse(_))
+        ));
     }
 }

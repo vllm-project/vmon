@@ -3574,6 +3574,9 @@ fn cluster_aggregate(cluster: &ClusterState) -> NodeMetrics {
     agg.admission_rejections_total = healthy.iter().map(|n| n.admission_rejections_total).sum();
     agg.admission_rejections_by_reason =
         merge_counts(healthy.iter().map(|n| &n.admission_rejections_by_reason));
+    agg.avg_requests_in_flight = healthy.iter().map(|n| n.avg_requests_in_flight).sum();
+    agg.avg_requests_running = healthy.iter().map(|n| n.avg_requests_running).sum();
+    agg.avg_requests_waiting = healthy.iter().map(|n| n.avg_requests_waiting).sum();
     agg.requests_waiting_capacity = healthy.iter().map(|n| n.requests_waiting_capacity).sum();
     agg.requests_waiting_deferred = healthy.iter().map(|n| n.requests_waiting_deferred).sum();
     agg.has_waiting_by_reason = healthy.iter().any(|n| n.has_waiting_by_reason);
@@ -3851,6 +3854,15 @@ fn draw_metrics_detail(
                     &format!("avg {:.2}", n.avg_request_preemptions),
                 ));
             }
+            // Time-averaged over the last interval, so short requests that
+            // start and finish between scrapes still show up here.
+            col_request.push(stat_row(
+                "Avg Conc",
+                &format!(
+                    "run {:.1}  wait {:.1}  total {:.1}",
+                    n.avg_requests_running, n.avg_requests_waiting, n.avg_requests_in_flight
+                ),
+            ));
             if n.has_waiting_by_reason {
                 col_request.push(stat_row(
                     "Waiting",
